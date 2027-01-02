@@ -110,6 +110,16 @@ fn mark_closed_then_close_input(state: &SessionStateTracker, close_input: impl F
     close_input();
 }
 
+/// What a session is told after a restart in place. It claims restored context
+/// only when there was a conversation to replay.
+fn restart_notice(account_label: &str, replayed: bool) -> String {
+    if replayed {
+        format!("Session restarted on account '{account_label}'. Conversation context restored.")
+    } else {
+        format!("Session restarted on account '{account_label}'. No earlier conversation was found to restore.")
+    }
+}
+
 /// Send an interrupt and settle what it overtakes. The broker stops parking and
 /// accepting answers BEFORE the interrupt goes out; the state moves right after
 /// the write, so the turn's result is read as an interrupt's; only then are the
@@ -858,6 +868,7 @@ impl ClaudeSession {
         let app_handle_heartbeat = app_handle.clone();
         let session_ctx_heartbeat = session_ctx.clone();
         let has_output_heartbeat = has_output.clone();
+        let state_for_heartbeat = state_tracker.clone();
         let start_time = Instant::now();
 
         let heartbeat_handle = thread::spawn(move || {
@@ -868,7 +879,11 @@ impl ClaudeSession {
                 }
                 thread::sleep(Duration::from_millis(100));
 
-                if has_output_heartbeat.load(Ordering::Relaxed) {
+                // Nothing to say once there is output, nor while the session is
+                // idle: text after `ready` reads as an answer in progress.
+                if has_output_heartbeat.load(Ordering::Relaxed)
+                    || !state_for_heartbeat.get().is_working()
+                {
                     continue;
                 }
 
@@ -1457,11 +1472,50 @@ impl ClaudeSession {
                 session_id_for_waiter, closed_deliberately
             );
 
+            // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-
+            // per-device-session-load, Phase 4): the process exit is the
+            // agentic run's observed end, unless ANOTHER live session holds
+            // this id. The run is keyed by the id, so ending it here would
+            // leave that session running with no run. That holder is the
+            // session a refused duplicate resume lost the id to
+            // (`SessionManager::register` refused the attempt, and its CLI
+            // exited here). A restart in place registers its successor after
+            // this exit, so the run ends here and the successor opens the next
+            // one (`agentic_successor_registered`). A promotion to a worktree
+            // does not wait for this exit: its successor may register between
+            // the read and the end below, find the run still open and open
+            // none, so the holder is read again after the end. This session's
+            // own state is
+            // Closed by now, so it never counts as its own holder.
+            let holder_live = || {
+                use tauri::Manager;
+                app_handle_for_waiter
+                    .try_state::<Arc<crate::claude_session::SessionManager>>()
+                    .is_some_and(|sm| sm.holds_live_session(&session_id_for_waiter))
+            };
+            if holder_live() {
+                info!(
+                    "Session {} process exited; another live session holds its task run id, \
+                     so the run stays open",
+                    session_id_for_waiter
+                );
+            } else {
+                crate::session::run_record_emitter::agentic_process_exited(&session_id_for_waiter);
+                if holder_live() {
+                    crate::session::run_record_emitter::agentic_successor_registered(
+                        &session_id_for_waiter,
+                        holder_live,
+                    );
+                }
+            }
+
             // Review notes sent into this worker are never confirmed from a
             // transcript (worker transcripts are not tailed); with the process
             // gone they can no longer arrive, so settle them `unknown` — unless
-            // a rate-limit restart above already registered a live successor
-            // under the same id. Fire-and-forget.
+            // a live session already holds the id (see above: the session
+            // a refused duplicate resume found). A restart in place registers
+            // its successor only later, so its notes settle here too.
+            // Fire-and-forget.
             crate::mcp::session_review::settle_on_task_run_end(
                 app_handle_for_waiter.clone(),
                 session_id_for_waiter.clone(),
@@ -2536,7 +2590,24 @@ impl ClaudeSession {
             },
         )?;
 
-        // Emit state event so frontend knows the session is back
+        // The dead process's exit ended the session's run; this one is the next.
+        crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
+            sm.holds_live_session(session_id)
+        });
+
+        // The notice first, the state last: a client that takes output as an
+        // answer in progress stays busy on any text that follows `ready`.
+        if let Some(ctx) = session_ctx {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                emit_ai_output(
+                    app_handle,
+                    &restart_notice(&label, conversation_context.is_some()),
+                    "status",
+                    None,
+                    Some(ctx),
+                );
+            }));
+        }
         crate::commands::ai_session::emit_session_state_ex(
             app_handle,
             session_id,
@@ -2544,22 +2615,6 @@ impl ClaudeSession {
             new_session.state(),
             true, // resumed flag
         );
-
-        // Notify user
-        if let Some(ctx) = session_ctx {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                emit_ai_output(
-                    app_handle,
-                    &format!(
-                        "Session restarted on account '{}'. Conversation context restored.",
-                        label
-                    ),
-                    "status",
-                    None,
-                    Some(ctx),
-                );
-            }));
-        }
 
         info!(
             "Session {} successfully restarted on account '{}'",
@@ -2764,6 +2819,24 @@ fn commit_restart(
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_restart_claims_restored_context_only_when_it_replayed_one() {
+        assert!(super::restart_notice("a", true).contains("context restored"));
+        let bare = super::restart_notice("a", false);
+        assert!(bare.contains("account 'a'"), "{bare}");
+        assert!(!bare.contains("context restored"), "{bare}");
+    }
+
+    /// The restart's `ready` must be the last thing a client hears of it.
+    #[test]
+    fn a_restart_announces_its_state_after_its_notice() {
+        let src = include_str!("session.rs");
+        let body = src.split_once("\n    fn restart_in_place(").unwrap().1;
+        let notice = body.find("restart_notice(&label").unwrap();
+        let state = body.find("emit_session_state_ex(").unwrap();
+        assert!(notice < state);
+    }
 
     /// A deliberate close is Closed BEFORE the CLI's stdin closes, so a CLI
     /// that exits on the EOF finds the waiter reading a deliberate close —

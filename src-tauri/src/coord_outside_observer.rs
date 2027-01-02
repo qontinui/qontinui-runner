@@ -1291,7 +1291,6 @@ pub struct Report {
 /// notification.
 ///
 /// Latches re-arm when the predicate stops holding, the way
-/// `webview_recovery::clear_native_ui_thread_hang` re-arms the hang report and
 /// `device_jwt_refresher`'s `dark_notified` re-arms on recovery — otherwise
 /// the first coord outage of a process's life would be the only one the
 /// operator ever hears about.

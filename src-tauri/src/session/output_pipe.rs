@@ -137,7 +137,10 @@ pub fn spawn(
     redact: bool,
     tenant: TenantScope,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(run_pipe(coord_sync, session_id, rx, redact, tenant))
+    // Not `tokio::spawn`, which panics on the thread `session_start` runs on.
+    let runtime = tauri::async_runtime::handle();
+    let pipe = run_pipe(coord_sync, session_id, rx, redact, tenant);
+    runtime.inner().spawn(pipe)
 }
 
 /// The pipe loop. Coalesces decoded (+ optionally redacted) output and

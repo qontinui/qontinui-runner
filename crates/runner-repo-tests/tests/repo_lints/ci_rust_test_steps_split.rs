@@ -808,36 +808,27 @@ fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
 
 /// Phase 5a of 2026-09-17-the-windows-test-gate-is-a-90-minute-build-wearing-a-test-shaped-bound:
 /// the JOB cap must contain the two Rust step bounds plus the measured time
-/// outside them (max 49.0 min over 881 windows jobs, 2026-09-24..10-07).
+/// outside them (max 143.7 min over 30 self-hosted Linux jobs, 2026-12-26..27;
+/// it was 49.0 over 881 hosted windows jobs, 2026-09-24..10-07).
 /// Otherwise a build that runs to its own bound becomes a job timeout, which
 /// GitHub concludes `cancelled`, and the `if: failure()` expiry summariser
 /// never runs — the attribution the build/run split exists to provide is
-/// erased one level up. 150 failed this: 90 + 20 + 49 = 159.
+/// erased one level up. 150 failed this: 90 + 20 + 49 = 159, and 215 cancelled
+/// job 161275828125, whose build and tests had passed.
 ///
-/// Steps added AFTER that measurement window cannot be inside its 49 minutes,
-/// so their own bounds join the floor (plan
-/// `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
-/// 2.6 and 4.1), read from the workflow so that raising one moves the floor.
+/// Nothing is added for the Unix-extractor and provisioning-e2e steps: they are
+/// inside the 143.7 minutes, or run on hosted machines only, where 49 minutes
+/// plus their 18 stay below it. A step added later, or one whose bound is raised, is not
+/// inside that figure: add its bound to the floor, or measure again.
 #[test]
 fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
-    const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 50; // 49.0 measured, rounded up
-    const BOUNDED_AFTER_THE_MEASUREMENT: [&str; 4] = [
-        UNIX_EXTRACTOR_SENTINEL,
-        PROVISIONING_E2E_UNKNOWN,
-        PROVISIONING_E2E_SETUP,
-        PROVISIONING_E2E,
-    ];
+    const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 144; // 143.7 measured, rounded up
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
     let build_bound = timeout_minutes(find_step(&steps, BUILD), BUILD);
     let run_bound = timeout_minutes(find_step(&steps, RUN), RUN);
-    let added: u64 = BOUNDED_AFTER_THE_MEASUREMENT
-        .iter()
-        .map(|name| timeout_minutes(find_step(&steps, name), name))
-        .sum();
-    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES + added;
-    // Both legs run these steps, so both carry the cap (the windows leg is the
-    // slower one the overhead was measured on).
+    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES;
+    // Both legs run these steps, so both carry the cap.
     for job in ["test", "test-windows"] {
         let job_cap = doc
             .get("jobs")
@@ -850,8 +841,8 @@ fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
         assert!(
             job_cap >= floor,
             "job `{job}` timeout-minutes ({job_cap}) must be >= `{BUILD}` ({build_bound}) \
-             + `{RUN}` ({run_bound}) + measured non-Rust overhead ({MEASURED_OVERHEAD_MAX_MINUTES}) \
-             + the bounds of {BOUNDED_AFTER_THE_MEASUREMENT:?} ({added}) = {floor}. A smaller \
+             + `{RUN}` ({run_bound}) + measured time outside them \
+             ({MEASURED_OVERHEAD_MAX_MINUTES}) = {floor}. A smaller \
              cap turns a build-bound expiry into a job-level `cancelled`, which the \
              `if: failure()` expiry summariser never explains."
         );
@@ -1480,7 +1471,8 @@ fn every_heavy_rust_job_emits_one_resource_report() {
         body.contains("--build-outcome \"${{ steps.run_rust_tests.outcome }}\""),
         "`{REPORT}` in job `test` must also pass the run half's outcome: {body}"
     );
-    // ... and the Tauri debug build, a third full compile+link on both legs.
+    // ... and the Tauri debug build, a third full compile+link (ubuntu leg only
+    // since Phase 6; `skipped` on the windows leg).
     const TAURI_BUILD: &str = "Build Tauri app (development)";
     assert_eq!(
         find_step(&steps, TAURI_BUILD)
@@ -1493,6 +1485,24 @@ fn every_heavy_rust_job_emits_one_resource_report() {
         body.contains("--build-outcome \"${{ steps.tauri_build.outcome }}\""),
         "`{REPORT}` in job `test` must also pass the Tauri build's outcome: {body}"
     );
+    // `clippy-windows` carries the windows Tauri debug build since plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 6,
+    // so its report combines that build's outcome with the clippy check's
+    // (the generic loop above already pins that the report is its last step).
+    let clippy_steps = job_steps(&doc, "clippy-windows");
+    assert_eq!(
+        find_step(&clippy_steps, TAURI_BUILD)
+            .get("id")
+            .and_then(|v| v.as_str()),
+        Some("tauri_build"),
+        "`{TAURI_BUILD}` in `clippy-windows` must carry `id: tauri_build`"
+    );
+    let clippy_report = command_lines(find_step(&clippy_steps, REPORT), REPORT);
+    assert!(
+        clippy_report.contains("--build-outcome \"${{ steps.tauri_build.outcome }}\""),
+        "`{REPORT}` in job `clippy-windows` must also pass the Tauri build's outcome: {clippy_report}"
+    );
+
     // peak_rss_mb is anonymous memory from the sampler the pre-build step
     // starts; the report must stop/read the SAME state dir.
     const STATE_DIR: &str = "\"$RUNNER_TEMP/qontinui-resource-report\"";
@@ -1770,7 +1780,10 @@ fn both_leftover_process_stops_call_the_tracked_script() {
         "the prep action must call `{SCRIPT}` from the workspace root"
     );
     let doc = ci_workflow();
-    let steps = job_steps(&doc, "test");
+    // The windows contract smoke, and the stop after it, run in
+    // `clippy-windows` since plan
+    // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 6.
+    let steps = job_steps(&doc, "clippy-windows");
     const STOP: &str =
         "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes";
     let body = command_lines(find_step(&steps, STOP), STOP);
@@ -1780,53 +1793,74 @@ fn both_leftover_process_stops_call_the_tracked_script() {
     );
 }
 
-/// The two `always()` cleanups of `test` act only on what THIS job set up: Unpoison
-/// only when Poison ran, and the post-smoke process stop only when the Windows prep
-/// step accepted the account. Without the gates a job whose prep refused an account
-/// (a person's, or one another registration shares) would still delete files and
-/// stop processes on it.
+/// The `always()` cleanups act only on what THEIR job set up: `test`'s Unpoison
+/// only when Poison ran, and `clippy-windows`' post-smoke process stop only when
+/// that job's Windows prep step accepted the account. Without the gates a job
+/// whose prep refused an account (a person's, or one another registration
+/// shares) would still delete files and stop processes on it.
+///
+/// The post-smoke stop moved to `clippy-windows` with the contract smoke (plan
+/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests Phase 6). A
+/// step gated on `steps.windows_prep` in a job whose prep carries no such id
+/// would read an EMPTY outcome and never run, so the id is pinned in the SAME
+/// job as the gate.
 #[test]
 fn the_always_cleanups_act_only_on_what_this_job_set_up() {
+    const PREP: &str =
+        "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target";
+    const STOP: &str =
+        "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes";
     let doc = ci_workflow();
-    let steps = job_steps(&doc, "test");
-    let cond = |name: &str| {
-        find_step(&steps, name)
+    let cond = |steps: &[serde_yaml::Value], name: &str| {
+        find_step(steps, name)
             .get("if")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string()
     };
-    let id = |name: &str| {
-        find_step(&steps, name)
+    let id = |steps: &[serde_yaml::Value], name: &str| {
+        find_step(steps, name)
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string()
     };
-    assert_eq!(id("Poison ambient state"), "poison");
+    let webview2 = |steps: &[serde_yaml::Value]| {
+        find_step(steps, PREP)
+            .get("with")
+            .and_then(|w| w.get("require-webview2"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+
+    let test = job_steps(&doc, "test");
+    assert_eq!(id(&test, "Poison ambient state"), "poison");
     assert_eq!(
-        cond("Unpoison ambient state"),
+        cond(&test, "Unpoison ambient state"),
         "always() && (steps.poison.outcome == 'success' || steps.poison.outcome == 'failure')"
     );
+    assert_eq!(id(&test, PREP), "windows_prep");
     assert_eq!(
-        id("Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target"),
-        "windows_prep"
+        webview2(&test).as_deref(),
+        Some("true"),
+        "`test`'s Windows prep must pass `require-webview2: \"true\"`"
+    );
+
+    let clippy = job_steps(&doc, "clippy-windows");
+    assert_eq!(
+        id(&clippy, PREP),
+        "windows_prep",
+        "`clippy-windows`' Windows prep must carry `id: windows_prep`: `{STOP}` is gated on it"
     );
     // The contract smoke renders through WebView2, so the prep must refuse a host
     // without it rather than let the smoke fail as if the PR broke it.
     assert_eq!(
-        find_step(
-            &steps,
-            "Self-hosted Windows: sibling cleanup, host preflight, compile caps and the persistent target"
-        )
-        .get("with")
-        .and_then(|w| w.get("require-webview2"))
-        .and_then(|v| v.as_str()),
+        webview2(&clippy).as_deref(),
         Some("true"),
-        "`test`'s Windows prep must pass `require-webview2: \"true\"`"
+        "`clippy-windows`' Windows prep must pass `require-webview2: \"true\"`: it runs the contract smoke"
     );
     assert_eq!(
-        cond("Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes"),
+        cond(&clippy, STOP),
         "always() && steps.windows_prep.outcome == 'success'"
     );
 }
@@ -2271,23 +2305,58 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
          `{SIDECAR_BUILD}`: release.yml's bundle reads the sidecars it writes"
     );
 
-    // 2. The Tauri build still uses the CI config and does not bundle.
-    let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
-    let invocation = build
-        .lines()
-        .find(|l| l.contains("tauri build"))
-        .unwrap_or_else(|| panic!("`{TAURI_BUILD}` runs no `tauri build`"));
-    assert!(
-        invocation.contains(&format!("--config {CI_CONFIG}")),
-        "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
+    // 2. The Tauri build, in BOTH jobs that carry one since plan
+    //    2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+    //    Phase 6 (`test` for ubuntu, `clippy-windows` for windows): it uses the
+    //    CI config and does not bundle, `Build frontend` precedes it, and the
+    //    exe freshness check directly follows it.
+    for job_name in ["test", "clippy-windows"] {
+        let steps = job_steps(&doc, job_name);
+        let build = command_lines(find_step(&steps, TAURI_BUILD), TAURI_BUILD);
+        let invocation = build
+            .lines()
+            .find(|l| l.contains("tauri build"))
+            .unwrap_or_else(|| panic!("`{TAURI_BUILD}` in `{job_name}` runs no `tauri build`"));
+        assert!(
+            invocation.contains(&format!("--config {CI_CONFIG}")),
+            "`{TAURI_BUILD}` must pass `--config {CI_CONFIG}`, or the tauri CLI runs \
          tauri.conf.json's whole `beforeBuildCommand` (a second frontend build and a third \
          copy of the sidecar release build). Got: {invocation}"
-    );
-    assert!(
-        invocation.contains("--no-bundle"),
-        "nothing in CI bundles, so nothing reads the sidecars there: `--no-bundle` must stay. \
+        );
+        assert!(
+            invocation.contains("--no-bundle"),
+            "nothing in CI bundles, so nothing reads the sidecars there: `--no-bundle` must stay. \
          Got: {invocation}"
-    );
+        );
+
+        // Frontend before the build, exe freshness check after it.
+        assert!(
+            position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
+            "`Build frontend` must run before `{TAURI_BUILD}`: with the hook empty it is the only \
+         thing that produces the `dist/` the exe embeds"
+        );
+        let assert_at = position(&steps, ASSERT_EXE);
+        assert_eq!(
+            assert_at,
+            position(&steps, TAURI_BUILD) + 1,
+            "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
+        );
+        let check = command_lines(&steps[assert_at], ASSERT_EXE);
+        for needle in [
+            "target/debug/qontinui-runner",
+            "-s \"$exe\"",
+            "-nt \"$RUNNER_TEMP/tauri-build-start\"",
+        ] {
+            assert!(
+                check.contains(needle),
+                "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
+            );
+        }
+        assert!(
+            build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
+            "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
+        );
+    }
 
     // 3. The ubuntu half: once, Linux-gated, before the Tauri build.
     let named = |steps: &[serde_yaml::Value]| {
@@ -2319,7 +2388,7 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
         "`{SIDECAR_STEP}` must come before `{TAURI_BUILD}`"
     );
 
-    // 4. The windows half: once, ungated, after clippy.
+    // 4. The windows half: once, ungated, after clippy and before the Tauri build.
     let clippy_steps = job_steps(&doc, "clippy-windows");
     assert_eq!(
         named(&clippy_steps),
@@ -2340,6 +2409,10 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
     assert!(
         position(&clippy_steps, CLIPPY) < position(&clippy_steps, SIDECAR_STEP),
         "`{SIDECAR_STEP}` must come after `{CLIPPY}` in `clippy-windows`"
+    );
+    assert!(
+        position(&clippy_steps, SIDECAR_STEP) < position(&clippy_steps, TAURI_BUILD),
+        "`{SIDECAR_STEP}` must come before `{TAURI_BUILD}` in `clippy-windows`"
     );
 
     // 5. clippy-windows runs whenever test-windows does: same needs SET (one
@@ -2412,34 +2485,6 @@ fn the_release_sidecar_build_runs_once_per_os_on_every_candidate() {
              release-profile compile is evidence only in a REQUIRED job"
         );
     }
-
-    // 7. Retained: frontend before the build, exe freshness check after it.
-    assert!(
-        position(&steps, "Build frontend") < position(&steps, TAURI_BUILD),
-        "`Build frontend` must run before `{TAURI_BUILD}`: with the hook empty it is the only \
-         thing that produces the `dist/` the exe embeds"
-    );
-    let assert_at = position(&steps, ASSERT_EXE);
-    assert_eq!(
-        assert_at,
-        position(&steps, TAURI_BUILD) + 1,
-        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}`"
-    );
-    let check = command_lines(&steps[assert_at], ASSERT_EXE);
-    for needle in [
-        "target/debug/qontinui-runner",
-        "-s \"$exe\"",
-        "-nt \"$RUNNER_TEMP/tauri-build-start\"",
-    ] {
-        assert!(
-            check.contains(needle),
-            "`{ASSERT_EXE}` must check `{needle}`; got:\n{check}"
-        );
-    }
-    assert!(
-        build.contains("touch \"$RUNNER_TEMP/tauri-build-start\""),
-        "`{TAURI_BUILD}` must stamp its start time for `{ASSERT_EXE}`'s freshness check"
-    );
 }
 
 /// Plan `2026-12-01-move-small-hosted-only-runner-ci-jobs-to-the-light-lane`.
@@ -3336,4 +3381,290 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
             "`windows-deferral-selftest` must run `{script}`"
         );
     }
+}
+
+/// Plan `2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests`
+/// Phase 6: the windows Tauri build and the SDK↔runner contract smoke run in
+/// `clippy-windows`, in parallel with `test (windows-latest)`, instead of on
+/// that leg (it was the longest required leg; measured 109.4 min with them,
+/// ~80.3 without). The ubuntu leg keeps its own Tauri build (D2).
+///
+/// What would go wrong silently, and what each assertion holds:
+///
+/// 1. each moved step exists ONCE, in `clippy-windows`, and not in the shared
+///    `test-steps` anchor, so the windows leg neither keeps a copy (the minutes
+///    stay) nor loses the smoke to a half-done move;
+/// 2. the anchor's Tauri build and its exe assert are gated to the ubuntu leg,
+///    so the windows leg does not build the exe a second time;
+/// 3. nothing in `clippy-windows` reads `matrix.`: it has no matrix, so a
+///    `matrix.platform == 'windows-latest'` gate carried over from the anchor
+///    would evaluate false and SKIP the smoke, which coord reads as passing;
+/// 4. the order: the three cheap PS 5.1 harness checks first (they need no exe,
+///    so a broken harness fails before ~1 h of compile and a clippy red cannot
+///    skip them), then clippy, the build, the exe assert, the smoke, the
+///    self-hosted cleanup, and the report last;
+/// 5. the smoke keeps its DB-less boot (`QONTINUI_ALLOW_NO_DB`) and runs the
+///    exe this job built;
+/// 6. the restore-only `shared-key: "test"` cache precedes the build (without
+///    it the build codegens every dependency cold) and never saves;
+/// 7. every `steps.<id>.` reference in `clippy-windows` names an id defined in
+///    that job (an unknown id expands to the empty string, not an error);
+/// 8. `timeout-minutes` stays more than 10 min above the ~94.4 min estimate in
+///    ci.yml's sizing comment (the plan's stop rule), so at or above 105;
+/// 9. no moved step but the self-hosted cleanup carries an `if:` or
+///    `continue-on-error`, either of which would drop its gate silently;
+/// 10. the bundled-PostgreSQL purge runs between the cache restore and the
+///    first compile, as in `test`: the exe built here embeds that archive.
+#[test]
+fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
+    const CLIPPY: &str = "Clippy check";
+    const TAURI_BUILD: &str = "Build Tauri app (development)";
+    const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
+    const EFFECT: &str = "Contract-smoke effect-probe verdict (PS 5.1)";
+    const CAPTURE: &str = "Contract-smoke component-capture verdicts (PS 5.1)";
+    const SUMMARY: &str = "Contract-smoke summary invariants (PS 5.1)";
+    const SMOKE: &str = "SDK↔runner contract smoke (direct-exe)";
+    const STOP: &str =
+        "Self-hosted Windows: stop the smoke's leftover runner and WebView2 processes";
+    const REPORT: &str = "Report this job's resources";
+    const PURGE: &str = "Purge cached bundled-PostgreSQL units that do not match the pin";
+    const UBUNTU_ONLY: &str = "matrix.platform == 'ubuntu-22.04'";
+
+    let doc = ci_workflow();
+    let clippy = job_steps(&doc, "clippy-windows");
+    let test = job_steps(&doc, "test");
+    let count = |steps: &[serde_yaml::Value], name: &str| {
+        steps.iter().filter(|s| step_name(s) == Some(name)).count()
+    };
+
+    // 1. Once in `clippy-windows`, never in the anchor (`test` and
+    //    `test-windows` share it, so reading `test` reads both).
+    for name in [
+        TAURI_BUILD,
+        ASSERT_EXE,
+        EFFECT,
+        CAPTURE,
+        SUMMARY,
+        SMOKE,
+        STOP,
+    ] {
+        assert_eq!(
+            count(&clippy, name),
+            1,
+            "`{name}` must appear exactly once in `clippy-windows`"
+        );
+    }
+    for name in [EFFECT, CAPTURE, SUMMARY, SMOKE, STOP] {
+        assert_eq!(
+            count(&test, name),
+            0,
+            "`{name}` moved to `clippy-windows`; the `test-steps` anchor must not keep a copy, \
+             or the windows test leg pays for it again"
+        );
+    }
+    // `test-windows` is `steps: *test-steps`, so it holds the same steps.
+    let test_windows = job_steps(&doc, "test-windows");
+    for name in [EFFECT, CAPTURE, SUMMARY, SMOKE, STOP] {
+        assert_eq!(
+            count(&test_windows, name),
+            0,
+            "`{name}` must not run on `test (windows-latest)`"
+        );
+    }
+
+    // 2. The anchor's build and assert: ubuntu leg only.
+    for name in [TAURI_BUILD, ASSERT_EXE] {
+        assert_eq!(
+            count(&test, name),
+            1,
+            "the ubuntu leg keeps its own `{name}`"
+        );
+        assert_eq!(
+            find_step(&test, name).get("if").and_then(|v| v.as_str()),
+            Some(UBUNTU_ONLY),
+            "`{name}` in the `test-steps` anchor must carry `if: {UBUNTU_ONLY}`: the windows \
+             leg's copy moved to `clippy-windows`"
+        );
+    }
+
+    // 3. No matrix reads in a job that has no matrix.
+    for step in &clippy {
+        let text = serde_yaml::to_string(step).expect("a step serialises");
+        assert!(
+            !text.contains("matrix."),
+            "`clippy-windows` has no matrix, so a `matrix.` read in `{}` evaluates empty and \
+             can skip the step silently: {text}",
+            step_name(step).unwrap_or("<unnamed>")
+        );
+    }
+
+    // 4. Order.
+    let order = [
+        "Build frontend",
+        EFFECT,
+        CAPTURE,
+        SUMMARY,
+        CLIPPY,
+        TAURI_BUILD,
+        ASSERT_EXE,
+        SMOKE,
+        STOP,
+        REPORT,
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            position(&clippy, pair[0]) < position(&clippy, pair[1]),
+            "in `clippy-windows`, `{}` must run before `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(
+        position(&clippy, ASSERT_EXE),
+        position(&clippy, TAURI_BUILD) + 1,
+        "`{ASSERT_EXE}` must directly follow `{TAURI_BUILD}` in `clippy-windows`"
+    );
+
+    // 5. The smoke's boot and its exe.
+    let smoke = find_step(&clippy, SMOKE);
+    assert_eq!(
+        smoke
+            .get("env")
+            .and_then(|e| e.get("QONTINUI_ALLOW_NO_DB"))
+            .and_then(|v| v.as_str()),
+        Some("1"),
+        "`{SMOKE}` must keep `QONTINUI_ALLOW_NO_DB: \"1\"`: no database is provisioned here"
+    );
+    let smoke_cmd = command_lines(smoke, SMOKE);
+    assert!(
+        smoke_cmd.contains("scripts/contract-smoke.ps1")
+            && smoke_cmd.contains("-DirectExe target/debug/qontinui-runner.exe"),
+        "`{SMOKE}` must run the contract smoke against the exe this job built: {smoke_cmd}"
+    );
+    assert!(
+        smoke.get("if").is_none(),
+        "`{SMOKE}` must carry no `if:`: it runs whenever the build before it succeeded"
+    );
+
+    // 6. The restore-only test cache, before the build.
+    let (cache_at, cache) = clippy
+        .iter()
+        .enumerate()
+        .find(|(_, s)| {
+            s.get("uses")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.starts_with("Swatinem/rust-cache@"))
+                && s.get("with")
+                    .and_then(|w| w.get("shared-key"))
+                    .and_then(|v| v.as_str())
+                    == Some("test")
+        })
+        .expect(
+            "`clippy-windows` must restore the `test` job's rust-cache (`shared-key: \"test\"`)",
+        );
+    assert!(
+        cache_at < position(&clippy, TAURI_BUILD),
+        "the `shared-key: \"test\"` restore must run before `{TAURI_BUILD}`"
+    );
+    assert_eq!(
+        cache.get("with").and_then(|w| w.get("save-if")),
+        Some(&serde_yaml::Value::Bool(false)),
+        "the `shared-key: \"test\"` cache in `clippy-windows` must be restore-only \
+         (`save-if: false`); `test` owns that entry's saves"
+    );
+
+    // 7. Every step reference resolves inside this job.
+    let defined: Vec<String> = clippy
+        .iter()
+        .filter_map(|s| s.get("id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    let re = regex::Regex::new(r"steps\.([A-Za-z_][A-Za-z0-9_-]*)\.")
+        .expect("the reference pattern compiles");
+    let mut referenced = Vec::new();
+    for step in &clippy {
+        let text = serde_yaml::to_string(step).expect("a step serialises");
+        for cap in re.captures_iter(&text) {
+            referenced.push(cap[1].to_string());
+        }
+    }
+    for id in ["clippy", "tauri_build", "windows_prep"] {
+        assert!(
+            referenced.iter().any(|r| r == id),
+            "`clippy-windows` must reference `steps.{id}.`; found {referenced:?}"
+        );
+    }
+    for id in &referenced {
+        assert!(
+            defined.contains(id),
+            "`clippy-windows` references `steps.{id}.` but no step there carries `id: {id}` \
+             (GitHub expands it to the empty string). Defined: {defined:?}"
+        );
+    }
+
+    // 8. The job cap.
+    let cap = doc
+        .get("jobs")
+        .and_then(|j| j.get("clippy-windows"))
+        .and_then(|j| j.get("timeout-minutes"))
+        .and_then(|v| v.as_u64())
+        .expect("`clippy-windows` must carry a literal integer `timeout-minutes`");
+    assert!(
+        cap >= 105,
+        "`clippy-windows`' `timeout-minutes` ({cap}) must stay more than 10 min above the \
+         ~94.4 min estimate in the comment above it; re-derive both together"
+    );
+
+    // Every rust-cache call exports CACHE_ON_FAILURE job-wide (default false),
+    // so the last call decides whether this job's OWN cache saves on a red main.
+    for step in clippy.iter().filter(|s| {
+        s.get("uses")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.starts_with("Swatinem/rust-cache@"))
+    }) {
+        assert_eq!(
+            step.get("with")
+                .and_then(|w| w.get("cache-on-failure"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "`{}` in `clippy-windows` must set `cache-on-failure: true`, or it turns the \
+             setting off for the job's own cache",
+            step_name(step).unwrap_or("<unnamed>")
+        );
+    }
+
+    // The harness checks run their own scripts under Windows PowerShell 5.1.
+    for (name, script) in [
+        (EFFECT, "test-effect-probe.ps1"),
+        (CAPTURE, "test-component-capture-probe.ps1"),
+        (SUMMARY, "test-smoke-summary.ps1"),
+    ] {
+        let cmd = command_lines(find_step(&clippy, name), name);
+        assert!(
+            cmd.trim_start().starts_with("powershell ") && cmd.contains(script),
+            "`{name}` must run `{script}` under `powershell` (5.1), not `pwsh`: {cmd}"
+        );
+    }
+
+    // 9. No condition or tolerance that could drop a moved gate.
+    for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, CAPTURE, SUMMARY, SMOKE] {
+        let step = find_step(&clippy, name);
+        for key in ["if", "continue-on-error"] {
+            assert!(
+                step.get(key).is_none(),
+                "`{name}` in `clippy-windows` must carry no `{key}`: it would drop the gate silently"
+            );
+        }
+    }
+
+    // 10. The purge: after the restore, before the first compile, ungated.
+    let purge = find_step(&clippy, PURGE);
+    assert!(
+        command_lines(purge, PURGE).contains("scripts/ci/purge-stale-bundled-postgres.mjs")
+            && purge.get("if").is_none(),
+        "`{PURGE}` must run its script in `clippy-windows`, with no `if`"
+    );
+    assert!(
+        cache_at < position(&clippy, PURGE) && position(&clippy, PURGE) < position(&clippy, CLIPPY),
+        "`{PURGE}` must run after the `test` cache restore and before `{CLIPPY}`"
+    );
 }

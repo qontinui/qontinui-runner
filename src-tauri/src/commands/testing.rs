@@ -984,7 +984,7 @@ fn bridge_task_failure(e: String) -> CommandResponse {
 /// * `state` - Application state containing the Python bridge
 ///
 /// `async` with a blocking body: it waits up to its Python timeout, and a sync
-/// command would wait on the main thread (plan
+/// command would hold up the ones behind it (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3). Always `Ok`, so the JS contract (a resolved `CommandResponse`)
 /// is unchanged.
@@ -1075,7 +1075,7 @@ fn analyze_page_playwright_blocking(
 /// * `state` - Application state containing the Python bridge
 ///
 /// `async` with a blocking body: it waits up to its Python timeout, and a sync
-/// command would wait on the main thread (plan
+/// command would hold up the ones behind it (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3). Always `Ok`, so the JS contract (a resolved `CommandResponse`)
 /// is unchanged.
@@ -1167,7 +1167,7 @@ fn analyze_page_playwright_script_blocking(
 /// * `state` - Application state containing the Python bridge
 ///
 /// `async` with a blocking body: it waits up to its Python timeout, and a sync
-/// command would wait on the main thread (plan
+/// command would hold up the ones behind it (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3). Always `Ok`, so the JS contract (a resolved `CommandResponse`)
 /// is unchanged.
@@ -1291,8 +1291,8 @@ pub struct GenerateTestInput {
 /// Uses the configured AI provider (Claude CLI, Claude API, etc.) to generate
 /// test code from a natural language description and optional page analysis context.
 ///
-/// This command is async to avoid blocking the main thread during AI generation,
-/// which can take a long time and would otherwise cause "Not Responding" on Windows.
+/// This command is async because AI generation can take a long time, and a sync
+/// command holds up the ones behind it.
 ///
 /// # Arguments
 /// * `input` - Generation parameters including prompt and test type

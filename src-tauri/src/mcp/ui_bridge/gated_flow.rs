@@ -52,7 +52,7 @@ fn unix_to_rfc3339(secs: i64) -> Option<String> {
 /// ```
 ///
 /// Field provenance:
-/// - `signed_in` — `crate::commands::auth::check_auth_status().authenticated`
+/// - `signed_in` — `crate::commands::auth::current_auth_status().authenticated`
 ///   (authoritative local-session check + best-effort `users/me` enrichment).
 /// - `tenant_id` — `crate::session::tenant_pin::resolve_tenant_pin().pinned()`
 ///   (a UUID read from `machine.json`; non-secret).
@@ -79,10 +79,10 @@ pub async fn ui_bridge_session_handler(
 
     let auth_manager = crate::auth::AuthManager::new();
 
-    // signed_in — authoritative via check_auth_status. Any error (which the
+    // signed_in — authoritative via current_auth_status. Any error (which the
     // command only returns on a transient validation failure) is treated as
     // not-signed-in for this read-only surface.
-    let signed_in = match crate::commands::auth::check_auth_status().await {
+    let signed_in = match crate::commands::auth::current_auth_status().await {
         Ok(status) => status.authenticated,
         Err(_) => false,
     };

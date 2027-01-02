@@ -139,6 +139,10 @@
   },
   "undeclared": [
     {
+      "path": "budgets.shell.max_pinned_share",
+      "reason": "the kit's `short` condition needs it; conditions.css emits no `short` rule"
+    },
+    {
       "path": "color.role.accent",
       "reason": "identity role not stated or imported; renders as a platform keyword"
     },
@@ -181,6 +185,10 @@
     {
       "path": "color.role.text",
       "reason": "identity role not stated or imported; renders as a platform keyword"
+    },
+    {
+      "path": "layout.shell.bar",
+      "reason": "the kit's `short` condition needs it; conditions.css emits no `short` rule"
     },
     {
       "path": "type.family.mono",
@@ -600,5 +608,24 @@
       "band": "1.2..1.45 ratio"
     }
   ],
-  "next_undeclared_group": "thresholds"
+  "next_undeclared_group": "thresholds",
+  "conditions": {
+    "wide": {
+      "state": "declared",
+      "media": "@media (width >= 768px)",
+      "reason": null,
+      "rules": 18,
+      "undeclared": []
+    },
+    "short": {
+      "state": "undeclared",
+      "media": null,
+      "reason": null,
+      "rules": 4,
+      "undeclared": [
+        "layout.shell.bar",
+        "budgets.shell.max_pinned_share"
+      ]
+    }
+  }
 }

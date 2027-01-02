@@ -392,21 +392,25 @@ async fn observe_slot_holder(
 
 /// The last slot-holder view per agent: `agent_id -> SlotHolderView`, served
 /// as `LoopingAgentStatus.slotHolder`. With more than one held slot it is the
-/// LAST slot walked this tick.
+/// last slot found Held in the walk.
 ///
 /// Cleared whenever the agent is not currently looking at a held slot: on
-/// acquire, on a clean stop, on an `Unavailable` acquire, on an agent-registry
-/// refusal, and when the slot cannot be named (no role / tenant / session
-/// registry). So the field is `None` whenever this runner holds the slot, has
-/// not yet observed a Held, or could not look this tick — never a stale holder.
+/// acquire, on a clean stop, on an `Unavailable` acquire when no earlier slot
+/// in that walk was Held, on an `acquire_permitted` refusal (agent registry, device
+/// drain, spawn backoff, orphan cooldown), and when the slot
+/// cannot be named (no role / tenant / session registry). So the field is
+/// `None` whenever this runner holds the slot or no slot could be observed
+/// this tick. A view can be up to about one lease TTL old;
+/// `observedAtUnixMs` says when it was observed.
 static LAST_SLOT_HOLDER: Mutex<Option<HashMap<String, SlotHolderView>>> = Mutex::new(None);
 
 /// The last-LOGGED holder per agent per slot resource key — the INFO edge.
 /// Kept apart from `LAST_SLOT_HOLDER` because the edge must be per slot: a
 /// per-agent memo compared slot 1's holder against slot 0's and logged a
-/// "change" on every tick once two slots were held. Cleared only on acquire
-/// and clean stop (so the next Held logs again), NOT on a coord blip — a
-/// transient `Unavailable` must not re-log an unchanged holder.
+/// "change" on every tick once two slots were held. Cleared on acquire and
+/// clean stop (so the next Held logs again), and pruned to the walked keys
+/// after a walk in which every slot was Held. An `Unavailable` acquire never
+/// touches it, so a transient one does not re-log an unchanged holder.
 static LAST_LOGGED_HOLDER: Mutex<Option<HashMap<String, HolderViewsByKey>>> = Mutex::new(None);
 
 fn last_slot_holder_for(agent_id: &str) -> Option<SlotHolderView> {
@@ -428,6 +432,14 @@ fn forget_slot_holder(agent_id: &str) {
     let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
         map.remove(agent_id);
+    }
+}
+
+/// Keep only the INFO-memo entries for `walked` resource keys.
+fn prune_logged_holder_keys(agent_id: &str, walked: &[String]) {
+    let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(per_key) = guard.as_mut().and_then(|m| m.get_mut(agent_id)) {
+        holder::retain_holder_keys(per_key, walked);
     }
 }
 
@@ -1884,16 +1896,56 @@ async fn reconcile_slot_lease(
         );
         return NOT_HELD;
     }
+    let keys: Vec<(u32, String)> = lease::candidate_slots(effective.slots, None)
+        .into_iter()
+        .map(|slot| {
+            let key = lease::slot_resource_key(&tenant_id.to_string(), role, slot);
+            (slot, key)
+        })
+        .collect();
+    let machine = &machine_id;
+    let session = claude_session_id.as_deref();
+    walk_slots(
+        agent_id,
+        keys,
+        obs.now_ms,
+        obs.proven_alive,
+        |key: String| async move {
+            crate::looping_agent_coord::acquire_slot(&key, machine, agent_id, session).await
+        },
+        |key: String, holder: Option<SlotHolder>| async move {
+            let obs = observe_slot_holder(&key, holder.as_ref(), tenant_id).await;
+            let age_ms = i64::try_from(obs.observed_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let observed_at_unix_ms = chrono::Utc::now().timestamp_millis().saturating_sub(age_ms);
+            SlotHolderView::from_observation(&key, &obs, &machine.to_string(), observed_at_unix_ms)
+        },
+    )
+    .await
+}
+
+/// The acquire walk over `keys`, in order, stopping at the first slot taken or
+/// unreachable. Coord's two calls are passed in (`acquire`, and `view_of` for a
+/// Held slot's holder) so the walk's holder bookkeeping can be tested.
+async fn walk_slots<A, AF, V, VF>(
+    agent_id: &str,
+    keys: Vec<(u32, String)>,
+    now_ms: i64,
+    proven_alive: bool,
+    mut acquire: A,
+    mut view_of: V,
+) -> lease::LeaseTick
+where
+    A: FnMut(String) -> AF,
+    AF: std::future::Future<Output = lease::AcquireOutcome>,
+    V: FnMut(String, Option<SlotHolder>) -> VF,
+    VF: std::future::Future<Output = SlotHolderView>,
+{
     let mut outcomes: Vec<(u32, lease::AcquireOutcome)> = Vec::new();
-    for slot in lease::candidate_slots(effective.slots, None) {
-        let resource_key = lease::slot_resource_key(&tenant_id.to_string(), role, slot);
-        let outcome = crate::looping_agent_coord::acquire_slot(
-            &resource_key,
-            &machine_id,
-            agent_id,
-            claude_session_id.as_deref(),
-        )
-        .await;
+    // Keys found Held this walk: a later `Unavailable` must not erase a holder
+    // just observed, and the INFO memo is pruned to the keys walked.
+    let mut walked_held: Vec<String> = Vec::new();
+    for (slot, resource_key) in keys {
+        let outcome = acquire(resource_key.clone()).await;
         let stop = match &outcome {
             _ if lease::spawn_permitted(&outcome) => {
                 info!(
@@ -1907,8 +1959,8 @@ async fn reconcile_slot_lease(
                     HeldSlot {
                         slot,
                         resource_key: resource_key.clone(),
-                        acquired_at_ms: obs.now_ms,
-                        last_proven_alive_ms: obs.proven_alive.then_some(obs.now_ms),
+                        acquired_at_ms: now_ms,
+                        last_proven_alive_ms: proven_alive.then_some(now_ms),
                     },
                 );
                 forget_slot_holder(agent_id);
@@ -1921,17 +1973,7 @@ async fn reconcile_slot_lease(
                 // this arm's control flow — a Held slot stays held and we fall
                 // through to "try the next slot" whatever the lookup says
                 // (named, not-held-at-lookup, or failed).
-                let obs = observe_slot_holder(&resource_key, holder.as_ref(), tenant_id).await;
-                let age_ms =
-                    i64::try_from(obs.observed_at.elapsed().as_millis()).unwrap_or(i64::MAX);
-                let observed_at_unix_ms =
-                    chrono::Utc::now().timestamp_millis().saturating_sub(age_ms);
-                let view = SlotHolderView::from_observation(
-                    &resource_key,
-                    &obs,
-                    &machine_id.to_string(),
-                    observed_at_unix_ms,
-                );
+                let view = view_of(resource_key.clone(), holder.clone()).await;
                 match view.is_this_machine {
                     Some(true) => debug!(
                         agent = %agent_id,
@@ -1953,6 +1995,7 @@ async fn reconcile_slot_lease(
                     ),
                 }
                 note_slot_holder(agent_id, view);
+                walked_held.push(resource_key.clone());
                 false
             }
             lease::AcquireOutcome::Unavailable(e) => {
@@ -1964,7 +2007,11 @@ async fn reconcile_slot_lease(
                     error = %e,
                     "looping_agent_supervisor: slot acquire unavailable — not spawning"
                 );
-                clear_slot_holder_status(agent_id);
+                // A held slot 0 followed by an unreachable slot 1 still has
+                // an observed holder to show.
+                if !holder::walk_saw_held(&outcomes) {
+                    clear_slot_holder_status(agent_id);
+                }
                 true
             }
             // `spawn_permitted` already covered Acquired.
@@ -1974,6 +2021,12 @@ async fn reconcile_slot_lease(
         if stop {
             break;
         }
+    }
+    // Every walked slot was Held: drop memo entries for keys no longer walked
+    // (the slot count shrank), so a later regrowth logs again. A walk that was
+    // cut short says nothing about the keys it never reached.
+    if holder::walk_all_held(&outcomes) {
+        prune_logged_holder_keys(agent_id, &walked_held);
     }
     lease::LeaseTick::walked(lease::walk_verdict(&outcomes))
 }
@@ -2799,6 +2852,10 @@ async fn spawn_looping_agent_terminal(
         Some(format!("looping-agent:{}", def.id)),
         def.repos.first().cloned(),
     );
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the terminal exists. Taken
+    // before the off-worker create closure; the stamp below runs after it.
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let created = crate::spawn_off_worker::run_terminal_create_off_worker(move || {
         crate::commands::terminal::create_tracked_terminal_session_backend(
             &tm,
@@ -2835,6 +2892,19 @@ async fn spawn_looping_agent_terminal(
     // No PTY opened (that CRITICAL refusal among the causes): give the gate's
     // slot back, so the next unattended spawn is not paced behind it.
     let (terminal_id, _coord_session) = created.inspect_err(|_| unattended_slot.refund())?;
+    // Run ledger: a looping agent's (re)launch; the agent's name is its kind.
+    crate::session::run_record_emitter::stamp_spawn_facts(
+        app,
+        &terminal_id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::LoopingAgent,
+        )
+        .spawn_kind("looping_agent")
+        .skill(crate::session::run_record_emitter::valid_first_command(
+            &def.name,
+        )),
+        spawn_since,
+    );
     Ok((terminal_id, pinned_session_id))
 }
 
@@ -3841,6 +3911,113 @@ mod liveness_glue_tests {
         assert!(!hold_respawn_of_unstarted_launch(&started, now));
         assert!(spawn_backoff_elapsed("test-started-launch-respawns", now));
         clear_spawn_failures(agent);
+    }
+}
+
+#[cfg(test)]
+mod slot_walk_tests {
+    use super::*;
+    use std::future::ready;
+
+    fn keys(agent: &str, n: u32) -> Vec<(u32, String)> {
+        (0..n).map(|i| (i, format!("{agent}:{i}"))).collect()
+    }
+
+    fn view(key: String) -> SlotHolderView {
+        SlotHolderView {
+            resource_key: key,
+            machine_id: Some("other".into()),
+            session: None,
+            source: "acquire",
+            is_this_machine: Some(false),
+            lookup_error: None,
+            observed_at_unix_ms: 0,
+        }
+    }
+
+    /// Walk `n` slots, answering Held up to `held` and Unavailable after.
+    async fn walk(agent: &str, n: u32, held: u32) {
+        walk_slots(
+            agent,
+            keys(agent, n),
+            0,
+            false,
+            |key| {
+                let slot: u32 = key.rsplit(':').next().unwrap().parse().unwrap();
+                ready(if slot < held {
+                    lease::AcquireOutcome::Held { holder: None }
+                } else {
+                    lease::AcquireOutcome::Unavailable("down".into())
+                })
+            },
+            |key, _| ready(view(key)),
+        )
+        .await;
+    }
+
+    fn logged_keys(agent: &str) -> Vec<String> {
+        let guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<String> = guard
+            .as_ref()
+            .and_then(|m| m.get(agent))
+            .map(|per_key| per_key.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn a_later_unavailable_slot_keeps_the_holder_seen_in_the_same_walk() {
+        let agent = "walk-keeps-holder";
+        walk(agent, 2, 1).await;
+        let seen = last_slot_holder_for(agent).map(|v| v.resource_key);
+        assert_eq!(seen, Some(format!("{agent}:0")));
+    }
+
+    #[tokio::test]
+    async fn a_walk_that_saw_no_holder_clears_the_earlier_view() {
+        let agent = "walk-clears-view";
+        walk(agent, 1, 1).await;
+        assert!(last_slot_holder_for(agent).is_some());
+        walk(agent, 1, 0).await;
+        assert!(last_slot_holder_for(agent).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_walk_forgets_keys_it_no_longer_walks() {
+        let agent = "walk-prunes-keys";
+        let both = vec![format!("{agent}:0"), format!("{agent}:1")];
+        walk(agent, 2, 2).await;
+        // Cut short at slot 0: slot 1 was never reached, so its memo stays.
+        walk(agent, 2, 0).await;
+        assert_eq!(logged_keys(agent), both);
+        // The slot count shrank and every walked slot was Held.
+        walk(agent, 1, 1).await;
+        assert_eq!(logged_keys(agent), vec![format!("{agent}:0")]);
+    }
+
+    #[tokio::test]
+    async fn acquiring_stops_the_walk_and_forgets_the_holder() {
+        let agent = "walk-acquires";
+        walk(agent, 1, 1).await;
+        let mut asked = Vec::new();
+        let tick = walk_slots(
+            agent,
+            keys(agent, 3),
+            0,
+            false,
+            |key| {
+                asked.push(key);
+                ready(lease::AcquireOutcome::Acquired)
+            },
+            |key, _| ready(view(key)),
+        )
+        .await;
+        assert!(tick.holds);
+        assert_eq!(asked, vec![format!("{agent}:0")]);
+        assert!(last_slot_holder_for(agent).is_none());
+        assert!(logged_keys(agent).is_empty());
+        clear_held_slot(agent);
     }
 }
 

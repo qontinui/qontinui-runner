@@ -786,6 +786,14 @@
       "reason": "the bulk resume door selects only claude-provider rows because it relaunches by claude_session_id; a non-claude row would need its CliProfile resume argv (profile_for_program) to be resumable here"
     },
     {
+      "file": "src-tauri/src/session/run_record_emitter.rs",
+      "item": "agentic_snapshot",
+      "pattern": "DEFAULT_PROVIDER",
+      "count": 1,
+      "class": "M",
+      "reason": "every agentic run is reported as claude, because AgenticRun keeps no provider; takes the provider from the launch / profile_for_program"
+    },
+    {
       "file": "src-tauri/src/session/served_residue.rs",
       "item": "<module>",
       "pattern": ".claude/",

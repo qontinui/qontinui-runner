@@ -91,6 +91,7 @@ import {
 import { SessionRecoveryBanner } from "./components/terminal/SessionRecoveryBanner";
 import { AdvisoryStackProvider } from "./components/terminal/AdvisoryStack";
 import { RunnerDrainBanner } from "./components/terminal/RunnerDrainBanner";
+import { WindowTroubleNotices } from "./components/terminal/WindowTroubleNotices";
 import { useProjectPageActivation } from "./components/terminal/useProjectPageActivation";
 import { useTerminalPages } from "./components/terminal/useTerminalPages";
 import { useTerminalWindowActions } from "./components/terminal/useTerminalWindowActions";
@@ -494,7 +495,7 @@ function AppContent() {
   // Stable nav handlers — passed into TerminalSessionProvider/PageSessionScope,
   // which is React.memo'd. Inline arrows here would change identity every
   // AppContent render, defeating the memo and (via the scope's register →
-  // setValues → provider re-render feedback) driving an infinite render loop.
+  // active page's provider re-render) driving an infinite render loop.
   const navigateToBuilder = useCallback(
     () => setActiveTab("unified-workflow-builder"),
     [setActiveTab],
@@ -741,6 +742,7 @@ function AppContent() {
                   so none of them can render superimposed on another.
                 */}
                 <AdvisoryStackProvider>
+                  <WindowTroubleNotices />
                   <TabContent
                     activeTab={activeTab}
                     setActiveTab={setActiveTab}
@@ -1027,6 +1029,8 @@ function AppContent() {
             <div className="card p-8 text-center space-y-4">
               <div className="inline-block w-12 h-12 border-4 border-primary border-t-transparent rounded-full animate-spin" />
               <p className="text-muted-foreground">{loadingMessage}</p>
+              {/* The one beside the tabs lies beneath this screen. */}
+              <WindowTroubleNotices loading />
             </div>
           </div>
         )}

@@ -340,6 +340,10 @@ pub mod native_executable;
 // LIB crate so both crates' `spawn_blocking` sites share ONE counter.
 pub mod wedge_diagnostics;
 
+// The threads the Tauri commands run on. In the LIB crate because the freeze
+// record above names the command that is running.
+pub mod command_lane;
+
 // Runtime scheduling-lag probe (plan
 // `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
 // Phase 0). In the LIB crate so `/health` (bin) and the heartbeats read ONE

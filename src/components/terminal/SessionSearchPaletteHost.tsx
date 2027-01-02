@@ -23,7 +23,12 @@ import { planNewZone } from "./sessionNewZone";
 import type { PaletteEntry } from "./sessionSearchPaletteModel";
 import { useSessionSearchPaletteOpen } from "./sessionSearchPaletteStore";
 import type { LayoutRequestSource, TerminalWorkMode } from "./terminalWorkMode";
-import { usePastSessions, type PastSession } from "./usePastSessions";
+import {
+  loadPastSessionsOnce,
+  refreshPastSessions,
+  usePastSessions,
+  type PastSession,
+} from "./usePastSessions";
 import type { UnifiedSession, UseSessionManagerReturn } from "./useSessionManager";
 import type { ZoneAssignments } from "./useZoneLayout";
 
@@ -63,11 +68,12 @@ export function SessionSearchPaletteHost({
 }: SessionSearchPaletteHostProps) {
   const open = useSessionSearchPaletteOpen();
   const past = usePastSessions();
-  const refreshPast = past.refresh;
-  // Previous sessions are re-read each time the palette opens.
+  // Previous sessions are there before the palette first opens, and are re-read
+  // each time it does.
   useEffect(() => {
-    if (open) void refreshPast();
-  }, [open, refreshPast]);
+    if (open) refreshPastSessions();
+    else loadPastSessionsOnce();
+  }, [open]);
 
   const { liveFacts, allSessions, openSession, recentlyClosed, reopenClosed } = manager;
 

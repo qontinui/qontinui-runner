@@ -196,7 +196,10 @@ cargo_build_jobs = 1
 #   the Actions leg green is this divergence, not a defect.
 #
 # DECLARED DIVERGENCES — ci.yml runs these in the `test` job, this lane does
-# not. The manifest has NO per-OS step selector (CiManifest is a flat
+# not. (Since plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
+# Phase 6 the windows Tauri build and the windows-only smoke steps below
+# run in ci.yml's `clippy-windows` job instead; `test` keeps the ubuntu Tauri
+# build. This lane mirrors neither, for the reasons given per step.) The manifest has NO per-OS step selector (CiManifest is a flat
 # `steps` list with deny_unknown_fields) and no shell strings, so an
 # OS-conditional step cannot be expressed without either failing on the
 # other OS or inventing a wrapper. Adding a selector is a runner-first
@@ -240,12 +243,14 @@ cargo_build_jobs = 1
 #   one toolchain is that difference.
 #
 # - "Contract-smoke effect-probe verdict (PS 5.1)" (windows only),
-#   `powershell -File scripts/tests/test-effect-probe.ps1`, and
+#   `powershell -File scripts/tests/test-effect-probe.ps1`,
+# - "Contract-smoke component-capture verdicts (PS 5.1)" (windows only),
+#   `powershell -File scripts/tests/test-component-capture-probe.ps1`, and
 # - "Contract-smoke summary invariants (PS 5.1)" (windows only),
-#   `powershell -File scripts/tests/test-smoke-summary.ps1`: both must run
-#   under Windows PowerShell 5.1 specifically (the defects they pin are 5.1-
-#   only), and `powershell` does not exist on a non-Windows CI node, where
-#   the step would fail to spawn rather than skip. Pure-logic, ~1s each,
+#   `powershell -File scripts/tests/test-smoke-summary.ps1`: all must run
+#   under Windows PowerShell 5.1, the smoke's own interpreter (the defects the
+#   first and last pin are 5.1-only), and `powershell` does not exist on a non-Windows CI node, where
+#   the step would fail to spawn rather than skip. Seconds each, no runner,
 #   runnable on any Windows box by hand.
 #
 # - "SDK↔runner contract smoke (direct-exe)" (windows only): BOOTS the

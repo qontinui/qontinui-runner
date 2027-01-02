@@ -38,7 +38,7 @@ use crate::session::session_ledger::display_name;
 use crate::session::session_lifecycle_store::{SessionLifecycleStore, TerminalSessionRecord};
 use crate::session::session_org_store::{SessionOrgOp, SessionOrgStore};
 use crate::session::transcript_facts::{newest_copy, TAIL_DEEP};
-use crate::terminal::transcript::find_transcript_config_dirs;
+use crate::terminal::transcript::{find_transcript_config_dirs, TranscriptFinder};
 use crate::turn_ending_shadow::{read_turn_final_text_at, DEFAULT_READ_CAP_BYTES};
 use qontinui_runner_lib::cli_profile::claude::PROFILE as CLAUDE;
 
@@ -190,6 +190,7 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
         .iter()
         .map(|gone| gone.record.claude_session_id.clone());
     let found = activity::find(accounts, &ids.collect());
+    let finder = TranscriptFinder::on_this_machine();
     let line = |Gone { record, by, at }: Gone| {
         let id = &record.claude_session_id;
         let working_dir = record.working_dir.as_deref();
@@ -213,7 +214,8 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
                 id,
             )
         };
-        let config_dir = || resume_config_dir(record.config_dir.as_deref(), working_dir, id);
+        let config_dir =
+            || resume_config_dir(record.config_dir.as_deref(), working_dir, id, &finder);
         started.then(|| SessionOrgOp::RecordClosed {
             session_key: id.clone(),
             // A line that is there keeps the name the person saw.

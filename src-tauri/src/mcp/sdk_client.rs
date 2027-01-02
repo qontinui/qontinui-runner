@@ -998,6 +998,32 @@ fn app_code_from_body(body: &str) -> Option<String> {
     code
 }
 
+/// The app's own code, when the dispatch error carries one.
+fn app_code(err: &DispatchError) -> Option<String> {
+    use super::command_relay::CommandRelayError;
+    match err {
+        DispatchError::AppAnswered { code, .. } => code.clone(),
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.code.clone(),
+        DispatchError::HttpStatus { body, .. } => app_code_from_body(body),
+        _ => None,
+    }
+}
+
+/// The body `handle_snapshot` answers when a NAMED app's snapshot failed.
+/// `code` is the app's own and is present only when it sent one: the explorer
+/// reads an authentication refusal off it (`auth_wall`).
+pub(crate) fn named_snapshot_failure(err: &DispatchError) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "success": false,
+        "error": dispatch_err_message(err),
+        "failure_origin": dispatch_failure_origin(err),
+    });
+    if let Some(code) = app_code(err) {
+        body["code"] = serde_json::Value::String(code);
+    }
+    body
+}
+
 /// The IPC-fallback decision, made from the dispatch error's CLASS — never
 /// from the live connection state.
 ///
@@ -1037,17 +1063,13 @@ fn app_code_from_body(body: &str) -> Option<String> {
 /// Case 1.
 fn ipc_fallback_refusal(err: &DispatchError, route: &str) -> Option<serde_json::Value> {
     use super::command_relay::CommandRelayError;
-    let (app_code, retryable) = match err {
+    let retryable = match err {
         DispatchError::NotConnected => return None,
-        DispatchError::AppAnswered {
-            code, retryable, ..
-        } => (code.clone(), *retryable),
-        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => {
-            (failure.code.clone(), failure.retryable)
-        }
-        DispatchError::HttpStatus { body, .. } => (app_code_from_body(body), None),
-        _ => (None, None),
+        DispatchError::AppAnswered { retryable, .. } => *retryable,
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.retryable,
+        _ => None,
     };
+    let app_code = app_code(err);
     let origin = dispatch_failure_origin(err);
     let detail = dispatch_err_message(err);
     let code = app_code.unwrap_or_else(|| SDK_DISPATCH_FAILED.to_string());
@@ -3247,15 +3269,7 @@ pub(crate) async fn handle_snapshot(
                 };
                 (StatusCode::OK, Json(labelled)).into_response()
             }
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": dispatch_err_message(&e),
-                    "failure_origin": dispatch_failure_origin(&e),
-                })),
-            )
-                .into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(named_snapshot_failure(&e))).into_response(),
         };
     }
 
@@ -10312,6 +10326,7 @@ mod tests {
     /// `OutcomeUnknown`, never `app_unreachable` and never a failed attempt.
     #[tokio::test]
     async fn a_named_action_whose_answer_could_not_be_read_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let app = axum::Router::new().fallback(|| async { "<html>not json</html>" });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10345,6 +10360,13 @@ mod tests {
             assert_eq!(
                 body["failure_origin"],
                 serde_json::json!("unknown"),
+                "{body}"
+            );
+            assert!(
+                matches!(
+                    classify_answer(body.clone()),
+                    Err(DriveFailure::OutcomeUnknown(_))
+                ),
                 "{body}"
             );
         }
@@ -10687,6 +10709,7 @@ async fn ",
     /// unreachable app. Drives the handler's named arm itself.
     #[tokio::test]
     async fn a_named_element_action_the_app_refused_is_an_app_failure() {
+        use crate::journey::explorer::{classify_answer, ActResult};
         let (registry, dispatcher) = http_app_answering(
             "named-act",
             serde_json::json!({"success": false, "error": "element not found: x", "code": "ELEMENT_NOT_FOUND"}),
@@ -10712,6 +10735,10 @@ async fn ",
             !crate::journey::capture::sdk_refusal(&body),
             "an error edge, not a refusal"
         );
+        assert!(
+            matches!(classify_answer(body.clone()), Ok(ActResult::Failed(_))),
+            "{body}"
+        );
     }
 
     /// The same for a named page navigation (the explorer's start URL): an
@@ -10719,6 +10746,7 @@ async fn ",
     /// no row), never `app_unreachable`.
     #[tokio::test]
     async fn a_named_navigation_the_app_refused_is_an_app_failure() {
+        use crate::journey::explorer::{classify_answer, ActResult};
         let (registry, dispatcher) = http_app_answering(
             "named-nav",
             serde_json::json!({"success": false, "error": "no such route"}),
@@ -10731,12 +10759,17 @@ async fn ",
         )
         .await;
         assert_eq!(body["failure_origin"], serde_json::json!("app"), "{body}");
+        assert!(
+            matches!(classify_answer(body.clone()), Ok(ActResult::Failed(_))),
+            "{body}"
+        );
     }
 
     /// A named app that is not there is a TRANSPORT refusal on both arms:
     /// nothing reached a UI, so the explorer reads `app_unreachable`.
     #[tokio::test]
     async fn a_named_app_that_is_not_there_is_a_transport_refusal() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("present", serde_json::json!({"success": true})).await;
         let (act, success, _) = named_element_action_with(
@@ -10755,6 +10788,13 @@ async fn ",
                 serde_json::json!("transport"),
                 "{body}"
             );
+            assert!(
+                matches!(
+                    classify_answer(body.clone()),
+                    Err(DriveFailure::Unreachable(_))
+                ),
+                "{body}"
+            );
         }
     }
 
@@ -10762,6 +10802,7 @@ async fn ",
     /// is the same unknown outcome — never read as having navigated.
     #[tokio::test]
     async fn a_named_navigation_with_no_success_flag_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("shrugging-nav", serde_json::json!({})).await;
         let body = named_page_navigate_with(
@@ -10776,13 +10817,24 @@ async fn ",
             serde_json::json!("unknown"),
             "{body}"
         );
-        // A navigation the app says it did is still acted: a success with no
-        // failure origin.
-        let (_registry, dispatcher) =
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Err(DriveFailure::OutcomeUnknown(_))
+            ),
+            "{body}"
+        );
+        // A navigation the app says it did is still acted.
+        let (registry, dispatcher) =
             http_app_answering("nav-ok", serde_json::json!({"success": true})).await;
         let body = named_page_navigate_with(&dispatcher, "nav-ok", serde_json::json!({})).await;
-        assert_eq!(body["success"], serde_json::json!(true), "{body}");
-        assert!(body.get("failure_origin").is_none(), "{body}");
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Ok(crate::journey::explorer::ActResult::Acted)
+            ),
+            "{body}"
+        );
     }
 
     /// A named action the app answered WITHOUT a boolean `success` is an
@@ -10791,6 +10843,7 @@ async fn ",
     /// outcome — never a failed attempt, never unreachable.
     #[tokio::test]
     async fn a_named_action_with_no_success_flag_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("shrugging", serde_json::json!({"result": null})).await;
         let (body, success, err) = named_element_action_with(
@@ -10813,6 +10866,13 @@ async fn ",
             body["error"]
                 .as_str()
                 .is_some_and(|e| e.starts_with("INDETERMINATE")),
+            "{body}"
+        );
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Err(DriveFailure::OutcomeUnknown(_))
+            ),
             "{body}"
         );
     }
