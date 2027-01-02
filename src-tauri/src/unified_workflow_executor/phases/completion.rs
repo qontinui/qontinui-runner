@@ -1200,7 +1200,9 @@ mod tests {
     async fn long_output_is_cut_on_a_character_boundary() {
         let pg = PgDb::new_for_test().await;
         create_run(&pg, "run-1").await;
-        let output = format!("{}X", "é".repeat(30_000));
+        // Two trailing bytes and the newline the cleanup adds put the cut at an
+        // odd byte, inside a two-byte character.
+        let output = format!("{}XY", "é".repeat(30_000));
         pg.append_task_output("run-1", &output)
             .await
             .expect("append output");
@@ -1208,7 +1210,7 @@ mod tests {
         let context = build_prior_phase_context(&pg, "run-1", 1).await;
 
         assert!(context.contains("...[earlier output truncated]..."));
-        assert!(context.contains("ééX"));
+        assert!(context.contains("ééXY"));
         assert!(!context.contains(&"é".repeat(25_000)));
     }
 }

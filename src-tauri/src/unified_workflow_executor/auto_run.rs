@@ -42,6 +42,12 @@ enum LaunchPlan {
     },
 }
 
+/// Whether a finished meta run starts the workflow it generated: only when it
+/// was asked to, its checks passed and nobody stopped it.
+pub(super) fn should_launch_generated(requested: bool, passed: bool, stopped: bool) -> bool {
+    requested && passed && !stopped
+}
+
 /// Run `database_work` to completion from a synchronous caller.
 ///
 /// The launch is called both from a runtime worker (the meta run's own spawned
@@ -564,6 +570,14 @@ mod tests {
             .expect("join")
             .expect("prepare");
         assert_eq!(workflow_id, stored_id);
+    }
+
+    #[test]
+    fn only_a_passed_run_that_nobody_stopped_starts_its_workflow() {
+        assert!(should_launch_generated(true, true, false));
+        assert!(!should_launch_generated(true, false, false));
+        assert!(!should_launch_generated(true, true, true));
+        assert!(!should_launch_generated(false, true, false));
     }
 
     /// The two halves of "Generate & Run": what the save step records is what

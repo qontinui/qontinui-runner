@@ -154,7 +154,9 @@ mod tests {
             // only slice when the `UI_BRIDGE_ROUTES` parse moved to
             // `ui_bridge::sdk_route_table` (`str::get` there);
             // the other 3 were slack. 409 measured by this test.
-            baseline: 409,
+            // 409 -> 408: the completion prompt's output tail moved to
+            // `str_utils::tail_str`, which does not slice by byte.
+            baseline: 408,
             gate_wiring: &[
                 ("Cargo.toml", "string_slice = { level = \"deny\""),
                 ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
