@@ -1637,7 +1637,8 @@ impl<'a> Perform for GridPerformer<'a> {
                     _ => {}
                 }
             }
-            // ICH, DCH and ECH: bash sends them when a line is edited in its middle.
+            // ICH, DCH and ECH. Bash sends the first two when a line is edited in its
+            // middle.
             '@' => self.grid.shift_cells(first_param(params, 1), true),
             'P' => self.grid.shift_cells(first_param(params, 1), false),
             'X' => {
