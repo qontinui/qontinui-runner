@@ -124,12 +124,20 @@
 //! look that closes an edge first waits out [`ACTION_SETTLE`], within that
 //! look's one deadline. When the time budget cuts the wait short the run stops
 //! `budget_time` rather than looking early, and the closing look waits out the
-//! rest. If the page then still shows what it showed before the action, the
-//! look is held back up to [`CHANGE_WAIT`] more while the page is peeked at
-//! ([`ExploreDriver::peek`], a snapshot the ledger ignores), and taken as soon
-//! as it changes. So an action that truly changes nothing costs the whole
-//! wait. It is a bound, not a proof of quiet: a route change slower than both
-//! together still reads `no_change`.
+//! rest. The look is then held back up to [`CHANGE_WAIT`] more, while the page
+//! is peeked at every [`CHANGE_POLL`] ([`ExploreDriver::peek`], a snapshot the
+//! ledger ignores), and taken early only when two consecutive readable peeks
+//! are equal AND show another page than before the action
+//! ([`PageMark::same_page`]). A skeleton, a toast or a dialog changes what the
+//! page offers, not which page it is, so it never ends the wait, however long it
+//! holds.
+//!
+//! So an action that changes nothing, one whose change stays on its page, and a
+//! page that never holds still each cost the whole wait, and the look is taken
+//! at its end. It is a bound, not a proof of quiet: a route change slower than
+//! both waits together still reads `no_change`, and a skeleton already on the
+//! NEW route, or a redirect passed through, that holds for two peeks is recorded
+//! as where the action led.
 //!
 //! ## Auth wall
 //!
@@ -170,7 +178,8 @@ mod select;
 
 pub use select::NotActivated;
 use select::{
-    entry_key, hops, routing_graph, select_next, without_broken, Choice, EntryKey, StepKey,
+    entry_key, graph_around, routing_graph, select_next, Choice, Distances, EntryKey, SelectInput,
+    Selection, StepKey,
 };
 
 // ---------------------------------------------------------------------------
@@ -630,7 +639,8 @@ pub struct Unsettled {
     /// Whether an exhausted frontier failed its confirmation: `Some(true)`
     /// when the final snapshot could not be tied to a fresh node (runner-side:
     /// a dropped event or a timeout), the app answered it with a failure or
-    /// an unreadable answer, or the ledger could not be re-read after it;
+    /// an unreadable answer, the ledger could not be re-read after it, or the
+    /// selection could not be re-run over what it read;
     /// `Some(false)` when it was confirmed. `None` (JSON `null`): no
     /// exhaustion was being confirmed, so this was not measured.
     pub exhaustion_unconfirmed: Option<bool>,
@@ -980,8 +990,8 @@ pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(5);
 /// (see the module's Settling section).
 pub(crate) const ACTION_SETTLE: Duration = Duration::from_secs(1);
 
-/// How much longer that look is held back while the page still shows what it
-/// showed before the action, and how often the page is peeked at meanwhile.
+/// How much longer that look may be held back for the app to reach another page
+/// and hold still there, and how often the page is peeked at meanwhile.
 pub(crate) const CHANGE_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const CHANGE_POLL: Duration = Duration::from_millis(500);
 
@@ -1066,8 +1076,8 @@ struct Run<'a, D: ExploreDriver> {
     /// What the next look must still wait of the last action's
     /// [`ACTION_SETTLE`]; zero when no edge awaits one.
     settle_owed: Duration,
-    /// What the next look may still wait for the page to change
-    /// ([`CHANGE_WAIT`]); zero when no edge awaits a change.
+    /// What the next look may still wait for the app to reach another page and
+    /// hold still there ([`CHANGE_WAIT`]); zero when no edge awaits a change.
     change_owed: Duration,
     /// The page at the last look or, once an action is fired, at the peek that
     /// licensed it: what the page is compared with to see the action's change.
@@ -1117,6 +1127,19 @@ enum Replayed {
 
 fn internal(detail: impl Into<String>) -> Halt {
     Halt::NoRow(NoRowKind::Internal, detail.into())
+}
+
+/// Run graph work, whose cost grows with the ledger, off the async worker. An
+/// `Err` is the task itself failing: it panicked, or the runtime is shutting
+/// down.
+async fn off_worker<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| {
+        tracing::error!(error = %e, "{what} failed");
+        format!("{what} failed: {e}")
+    })
 }
 
 /// One look's deadline. Every wait inside the look — the baseline barrier,
@@ -1328,23 +1351,32 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         self.visited.union(&self.cut_off).cloned().collect()
     }
 
-    /// Hold the look back while the page still shows what it showed before the
-    /// last action, up to what is owed of [`CHANGE_WAIT`]. A wait `dl` cut short
-    /// keeps the rest owed and refuses the look, as [`Self::settle_within`].
+    /// Hold the look back until two consecutive peeks show the same NEW page (the
+    /// module's Settling section), up to what is owed of [`CHANGE_WAIT`]. A wait
+    /// `dl` cut short keeps the rest owed and refuses the look, as
+    /// [`Self::settle_within`].
     async fn await_change(&mut self, dl: LookDeadline) -> Result<(), Halt> {
+        // The last peek, when it showed another page than before the action.
+        let mut arrived: Option<PageMark> = None;
         while !self.change_owed.is_zero() {
             let Some(before) = self.mark.clone() else {
                 break;
             };
-            // A page that cannot be read is not one that changed: it may be
-            // reloading, and the look it gets is the one after the wait. The
+            // A page that cannot be read is not one that arrived: it may be
+            // reloading, and what it showed before that no longer counts. The
             // peek's own time counts, so a slow app cannot stretch the wait.
             let asked = tokio::time::Instant::now();
             let bound = self.change_owed.min(dl.left());
-            let peeked = tokio::time::timeout(bound, self.d.peek()).await;
-            if matches!(&peeked, Ok(Some(now)) if now.mark != before) {
+            let now = tokio::time::timeout(bound, self.d.peek())
+                .await
+                .ok()
+                .flatten()
+                .map(|now| now.mark)
+                .filter(|now| !now.same_page(&before));
+            if now.is_some() && now == arrived {
                 break;
             }
+            arrived = now;
             self.change_owed = self.change_owed.saturating_sub(asked.elapsed());
             if self.change_owed.is_zero() {
                 break;
@@ -1518,7 +1550,8 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         }
     }
 
-    async fn rows_within(&mut self, deadline: Duration) -> Result<JourneyGraph, Halt> {
+    /// Read the ledger and build the graph the run plans over.
+    async fn rows_within(&mut self, deadline: Duration) -> Result<Arc<JourneyGraph>, Halt> {
         let rows = tokio::time::timeout(deadline, self.d.ledger_rows())
             .await
             .map_err(|_| self.time_up())?
@@ -1527,34 +1560,60 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         // A ledger that is not `writing` may lack this run's own edges and
         // frontier rows: what was read is not the frontier the app has.
         self.unsettled.ledger_not_writing |= rows.ledger.state != LedgerState::Writing;
-        let mut graph = routing_graph(&rows.edges, &rows.frontier, &rows.ledger);
-        self.cut_off.clear();
-        if let (false, Some(start)) = (self.broken.is_empty(), self.start_key.as_deref()) {
-            let whole = graph;
-            graph = routing_graph(
-                &without_broken(&rows.edges, &self.broken),
+        let unparseable = rows.rows_unparseable;
+        let (broken, start_key) = (self.broken.clone(), self.start_key.clone());
+        let (graph, cut_off) = off_worker("building the journey graph", move || {
+            graph_around(
+                &rows.edges,
                 &rows.frontier,
                 &rows.ledger,
-            );
-            self.cut_off = whole
-                .nodes
-                .iter()
-                .map(|n| &n.key)
-                .filter(|k| hops(&whole, start, k).is_some() && hops(&graph, start, k).is_none())
-                .cloned()
-                .collect();
-        }
+                &broken,
+                start_key.as_deref(),
+            )
+        })
+        .await
+        .map_err(internal)?;
+        self.cut_off = cut_off;
         // Unreadable rows: unparsed ones, and rows that failed their contract
         // (an untrusted frontier row may be an open entry anywhere; an
         // untrusted edge, a route the run cannot see). Latest read wins.
-        self.unsettled.rows_unreadable = rows.rows_unparseable + graph.coverage.rows_rejected;
-        Ok(graph)
+        self.unsettled.rows_unreadable = unparseable + graph.coverage.rows_rejected;
+        Ok(Arc::new(graph))
     }
 
-    async fn rows(&mut self) -> Result<JourneyGraph, Halt> {
+    async fn rows(&mut self) -> Result<Arc<JourneyGraph>, Halt> {
         self.check_time()?;
         let deadline = self.remaining();
         self.rows_within(deadline).await
+    }
+
+    /// Select over `graph` with the app at `here`, and keep what the selection
+    /// counted as unsettled.
+    async fn select(
+        &mut self,
+        graph: &Arc<JourneyGraph>,
+        start_key: &str,
+        here: &JourneyNode,
+    ) -> Result<Selection, Halt> {
+        let input = SelectInput {
+            graph: Arc::clone(graph),
+            start_key: start_key.to_string(),
+            url_lands_on: self.url_lands_on.clone(),
+            current_key: here.key(),
+            max_depth: self.budget.max_depth,
+            actions_left: self.budget.max_actions - self.spent_actions,
+            attempted: self.attempted.clone(),
+            visited: self.counted_nodes(),
+            live_menu_items: self.live_menu_items.clone(),
+        };
+        let selection = off_worker("selecting the next entry", move || select_next(&input))
+            .await
+            .map_err(internal)?;
+        self.unsettled.unroutable = selection.skipped.unroutable;
+        self.unsettled.undrivable = self.undrivable_tried + selection.menu_items;
+        self.unsettled.component_actions = selection.skipped.component_actions;
+        self.unsettled.activation_failed_open = selection.failed_open;
+        Ok(selection)
     }
 
     /// Replay one D4-safe edge, from the node it was observed at only.
@@ -1780,29 +1839,18 @@ pub(crate) async fn explore<D: ExploreDriver>(
         }
         match confirmed {
             Ok((Ok(here), Some(graph))) if exhausted => match run.start_key.clone() {
-                Some(start_key) => {
-                    let again = select_next(
-                        &graph,
-                        &start_key,
-                        run.url_lands_on.as_deref(),
-                        &here.key(),
-                        run.budget.max_depth,
-                        run.budget.max_actions - run.spent_actions,
-                        &run.attempted,
-                        &run.counted_nodes(),
-                        &run.live_menu_items,
-                    );
-                    run.unsettled.unroutable = again.skipped.unroutable;
-                    run.unsettled.undrivable = run.undrivable_tried + again.menu_items;
-                    run.unsettled.component_actions = again.skipped.component_actions;
-                    run.unsettled.activation_failed_open = again.failed_open;
-                    run.unsettled.open_at_confirmation = Some(
-                        again.budget_left.len() as u32
-                            + again.skipped.unroutable
-                            + activated_still_open(&run.accounting, &graph),
-                    );
-                    run.unsettled.exhaustion_unconfirmed = Some(false);
-                }
+                Some(start_key) => match run.select(&graph, &start_key, &here).await {
+                    Ok(again) => {
+                        run.unsettled.open_at_confirmation = Some(
+                            again.budget_left.len() as u32
+                                + again.skipped.unroutable
+                                + activated_still_open(&run.accounting, &graph),
+                        );
+                        run.unsettled.exhaustion_unconfirmed = Some(false);
+                    }
+                    // Only the selection's own task failing, which is logged.
+                    Err(_) => run.unsettled.exhaustion_unconfirmed = Some(true),
+                },
                 None => run.unsettled.exhaustion_unconfirmed = Some(true),
             },
             Ok((
@@ -1900,23 +1948,12 @@ async fn explore_inner<D: ExploreDriver>(
             Err(h) => return h,
         };
         run.accounting.see(&graph, &run.visited);
-        let selection = select_next(
-            &graph,
-            &start_key,
-            run.url_lands_on.as_deref(),
-            &here.key(),
-            run.budget.max_depth,
-            run.budget.max_actions - run.spent_actions,
-            &run.attempted,
-            &run.counted_nodes(),
-            &run.live_menu_items,
-        );
+        let selection = match run.select(&graph, &start_key, &here).await {
+            Ok(s) => s,
+            Err(h) => return h,
+        };
         run.budget_left = selection.budget_left;
         *not_activated = selection.skipped;
-        run.unsettled.unroutable = selection.skipped.unroutable;
-        run.unsettled.undrivable = run.undrivable_tried + selection.menu_items;
-        run.unsettled.component_actions = selection.skipped.component_actions;
-        run.unsettled.activation_failed_open = selection.failed_open;
         if let Err(h) = run.check_time() {
             return h;
         }
@@ -2953,13 +2990,22 @@ pub(crate) async fn check_node_start<D: ExploreDriver>(
         None => return Err(no_producer()),
     };
     let rows = d.ledger_rows().await.map_err(unavailable)?;
-    let graph = routing_graph(&rows.edges, &rows.frontier, &rows.ledger);
-    if graph.node(start_key).is_none() {
+    let (from, to) = (here.clone(), start_key.to_string());
+    let (observed, reachable) = off_worker("checking the start node", move || {
+        let graph = routing_graph(&rows.edges, &rows.frontier, &rows.ledger);
+        (
+            graph.node(&to).is_some(),
+            Distances::from(&graph, &from).to(&to).is_some(),
+        )
+    })
+    .await
+    .map_err(unavailable)?;
+    if !observed {
         return Err(unprocessable(format!(
             "start node {start_key} has never been observed for this app"
         )));
     }
-    if hops(&graph, &here, start_key).is_none() {
+    if !reachable {
         return Err(unprocessable(format!(
             "the app is at {here}, and no observed D4-safe path leads from there to start node \
              {start_key}; start from a URL instead"

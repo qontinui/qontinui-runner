@@ -11,10 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use qontinui_types::journey::{
-    EdgeOutcome, FrontierEntry, FrontierReason, JourneyEdgeObservation, JourneyNode, JourneyTrigger,
+    steps_to, EdgeOutcome, FrontierEntry, FrontierReason, JourneyEdgeObservation, JourneyNode,
+    JourneyTrigger,
 };
 use serde_json::{json, Value};
 
+use super::select::without_broken;
 use super::*;
 use crate::journey::capture::{BarrierMiss, BARRIER_TIMEOUT};
 use crate::journey::frontier::{d4_reason, d4_reason_is_observation, effect_str};
@@ -204,6 +206,11 @@ struct SimApp {
     /// and what is left of it now.
     blackout_on_click: Duration,
     blackout: Duration,
+    /// `element id -> changes` its next click starts, instead of a transition:
+    /// each lands after that much [`ExploreDriver::settle`] time from the click.
+    after_click: BTreeMap<String, Vec<(Duration, Change)>>,
+    /// The ones still on their way, with the time each still needs.
+    landing: Vec<(Duration, Change)>,
 }
 
 /// One change the simulated app makes on its own.
@@ -214,6 +221,8 @@ enum Change {
     Current(String),
     /// This URL now leads to this page.
     Url(String, String),
+    /// The app cannot be read for this long.
+    Blackout(Duration),
 }
 
 fn page_node(spec: &str) -> JourneyNode {
@@ -305,6 +314,8 @@ impl SimApp {
             routes: BTreeMap::new(),
             blackout_on_click: Duration::ZERO,
             blackout: Duration::ZERO,
+            after_click: BTreeMap::new(),
+            landing: Vec::new(),
         }
     }
 
@@ -326,6 +337,19 @@ impl SimApp {
 
     fn page(&mut self, name: &str, node: JourneyNode, elements: Vec<Value>) {
         self.pages.insert(name.into(), Page { node, elements });
+    }
+
+    fn apply(&mut self, change: Change) {
+        match change {
+            Change::Elements(page, elements) => {
+                self.pages.get_mut(&page).expect("a page").elements = elements;
+            }
+            Change::Current(page) => self.current = Some(page),
+            Change::Url(url, page) => {
+                self.urls.insert(url, page);
+            }
+            Change::Blackout(how_long) => self.blackout = how_long,
+        }
     }
 
     fn go(&mut self, from: &str, element: &str, to: &str) {
@@ -518,15 +542,8 @@ impl ExploreDriver for SimApp {
         // `handle_snapshot` returns it — so the explorer is tested reading the
         // layer it reads live.
         let answer = json!({ "success": true, "data": self.snapshot_json() });
-        match self.after_snapshot.remove(&self.snapshots) {
-            Some(Change::Elements(page, elements)) => {
-                self.pages.get_mut(&page).expect("a page").elements = elements;
-            }
-            Some(Change::Current(page)) => self.current = Some(page),
-            Some(Change::Url(url, page)) => {
-                self.urls.insert(url, page);
-            }
-            None => {}
+        if let Some(change) = self.after_snapshot.remove(&self.snapshots) {
+            self.apply(change);
         }
         Ok(answer)
     }
@@ -631,7 +648,9 @@ impl ExploreDriver for SimApp {
         }
         self.activations.push((element_id.into(), action.into()));
         self.blackout = self.blackout_on_click;
-        if let Some(to) = self.transitions.get(&(page, element_id.to_string())) {
+        if let Some(changes) = self.after_click.remove(element_id) {
+            self.landing = changes;
+        } else if let Some(to) = self.transitions.get(&(page, element_id.to_string())) {
             if self.transition_delay.is_zero() {
                 self.current = Some(to.clone());
             } else {
@@ -683,6 +702,13 @@ impl ExploreDriver for SimApp {
                 self.current = Some(to);
             } else {
                 self.transition_in_flight = Some((to, needs - wait));
+            }
+        }
+        for (needs, change) in std::mem::take(&mut self.landing) {
+            if wait >= needs {
+                self.apply(change);
+            } else {
+                self.landing.push((needs - wait, change));
             }
         }
         if self.tokio_clock.is_some() {
@@ -1259,6 +1285,31 @@ fn entry(node: &str, fp: &str, seen: &str, effect: Option<&str>) -> FrontierEntr
     e
 }
 
+/// A selection at the start node `at`: no start URL, depth 0, ten actions left,
+/// and nothing attempted, stood on or seen live.
+fn select_at(graph: &JourneyGraph, at: &str) -> SelectInput {
+    SelectInput {
+        graph: Arc::new(graph.clone()),
+        start_key: at.to_string(),
+        url_lands_on: None,
+        current_key: at.to_string(),
+        max_depth: 0,
+        actions_left: 10,
+        attempted: BTreeSet::new(),
+        visited: BTreeSet::new(),
+        live_menu_items: BTreeSet::new(),
+    }
+}
+
+/// Hop count from `from` to `to`, with the path.
+fn hops(graph: &JourneyGraph, from: &str, to: &str) -> Option<(u32, Vec<JourneyGraphEdge>)> {
+    if from == to {
+        return Some((0, Vec::new()));
+    }
+    let s = steps_to(graph, from, to);
+    s.steps.map(|n| (n as u32, s.path))
+}
+
 #[test]
 fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     let key = crate::journey::test_fixtures::key;
@@ -1291,18 +1342,8 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
         ),
     ];
     let graph = routing_graph(&[], &frontier, &writing());
-    let none = BTreeSet::new();
-    let pick = select_next(
-        &graph,
-        &key("home"),
-        None,
-        &key("home"),
-        0,
-        10,
-        &BTreeSet::new(),
-        &none,
-        &BTreeSet::new(),
-    );
+    let at_home = select_at(&graph, &key("home"));
+    let pick = select_next(&at_home);
     let Choice::Next {
         entry: chosen,
         depth,
@@ -1313,7 +1354,7 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     };
     assert_eq!(chosen.affordance_fingerprint, "fp-old");
     assert_eq!(*depth, 0);
-    assert_eq!(route.cost(), 1);
+    assert!(!route.via_start_url && route.path.is_empty(), "{route:?}");
     // What only the budget could keep from the run: the two read entries —
     // never the write row or the component action.
     assert_eq!(
@@ -1330,17 +1371,10 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
         .iter()
         .map(|fp| (key("home"), fp.to_string()))
         .collect();
-    let stop = select_next(
-        &graph,
-        &key("home"),
-        None,
-        &key("home"),
-        0,
-        10,
-        &attempted,
-        &none,
-        &BTreeSet::new(),
-    );
+    let stop = select_next(&SelectInput {
+        attempted,
+        ..at_home.clone()
+    });
     assert_eq!(stop.choice, Choice::Stop(StopReason::FrontierExhausted));
     assert_eq!(stop.skipped.component_actions, 1);
     // ...which `settle_stop` accepts only when nothing is unsettled — and an
@@ -1378,17 +1412,10 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     }
 
     // No action left: budget_actions, not exhausted.
-    let stop = select_next(
-        &graph,
-        &key("home"),
-        None,
-        &key("home"),
-        0,
-        0,
-        &BTreeSet::new(),
-        &none,
-        &BTreeSet::new(),
-    );
+    let stop = select_next(&SelectInput {
+        actions_left: 0,
+        ..at_home
+    });
     assert_eq!(stop.choice, Choice::Stop(StopReason::BudgetActions));
 }
 
@@ -1407,17 +1434,12 @@ fn an_entry_outside_the_start_component_counts_only_where_the_run_stood() {
     ];
     let graph = routing_graph(&[], &frontier, &writing());
     let pick = |visited: &BTreeSet<String>| {
-        select_next(
-            &graph,
-            &key("home"),
-            Some(&key("home")),
-            &key("home"),
-            5,
-            10,
-            &BTreeSet::new(),
-            visited,
-            &BTreeSet::new(),
-        )
+        select_next(&SelectInput {
+            url_lands_on: Some(key("home")),
+            max_depth: 5,
+            visited: visited.clone(),
+            ..select_at(&graph, &key("home"))
+        })
     };
     // Never stood there: not this run's frontier — uncounted.
     let unseen = pick(&BTreeSet::new());
@@ -2415,20 +2437,9 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
         entry("home", "fp-y", "2026-10-28T10:00:01.000000Z", Some("read")),
     ];
     let graph = routing_graph(&[], &frontier, &writing());
-    let none: BTreeSet<EntryKey> = BTreeSet::new();
-    let nowhere: BTreeSet<String> = BTreeSet::new();
     // Fresh entries first: the retry waits behind fp-y although it is older.
-    let pick = select_next(
-        &graph,
-        &key("home"),
-        None,
-        &key("home"),
-        0,
-        10,
-        &none,
-        &nowhere,
-        &BTreeSet::new(),
-    );
+    let at_home = select_at(&graph, &key("home"));
+    let pick = select_next(&at_home);
     let Choice::Next { entry: chosen, .. } = &pick.choice else {
         panic!("{pick:?}")
     };
@@ -2440,17 +2451,10 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
         .iter()
         .map(|fp| (key("home"), fp.to_string()))
         .collect();
-    let stop = select_next(
-        &graph,
-        &key("home"),
-        None,
-        &key("home"),
-        0,
-        10,
-        &attempted,
-        &nowhere,
-        &BTreeSet::new(),
-    );
+    let stop = select_next(&SelectInput {
+        attempted,
+        ..at_home
+    });
     assert_eq!(stop.choice, Choice::Stop(StopReason::FrontierExhausted));
     assert_eq!(stop.failed_open, 1);
     let (reason, why) = settle_stop(
@@ -2463,17 +2467,7 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
     assert_eq!(reason, StopReason::FrontierUnsettled);
     assert!(why.unwrap().contains("1 activation_failed row(s) open"));
     // Outside the start's component and never stood on: not this run's.
-    let far = select_next(
-        &graph,
-        &key("elsewhere"),
-        None,
-        &key("elsewhere"),
-        0,
-        10,
-        &none,
-        &nowhere,
-        &BTreeSet::new(),
-    );
+    let far = select_next(&select_at(&graph, &key("elsewhere")));
     assert_eq!(far.failed_open, 0);
 }
 
@@ -3379,9 +3373,15 @@ async fn a_click_whose_navigation_lands_after_its_answer_closes_changed_never_no
         "the page behind the delayed navigation was reached"
     );
     // One whole settle per action and navigation, and none for a look that
-    // closes no edge (the confirming look after the frontier ran out).
-    assert_eq!(app.settles.len(), app.navigations + app.activations.len());
-    assert!(app.settles.iter().all(|w| *w == ACTION_SETTLE));
+    // closes no edge (the confirming look after the frontier ran out). Each
+    // also waits one poll for the second peek that proves its new page holds
+    // still, except the start navigation: the app was on no page before it, so
+    // there is nothing to compare with.
+    let actions = app.navigations + app.activations.len();
+    let (settles, polls): (Vec<Duration>, Vec<Duration>) =
+        app.settles.iter().partition(|w| **w == ACTION_SETTLE);
+    assert_eq!(settles.len(), actions);
+    assert_eq!(polls, vec![CHANGE_POLL; actions - 1]);
     nothing_vanishes(&o, &app);
 }
 
@@ -3778,17 +3778,12 @@ fn an_undeclared_menu_item_is_no_candidate_and_no_budget_kept_it() {
     };
     let edges = [observed("explorer", None, Some("link"))];
     let pick = |rows: &[FrontierEntry], actions_left: u32, max_depth: u32| {
-        select_next(
-            &routing_graph(&edges, rows, &writing()),
-            &home,
-            None,
-            &home,
+        select_next(&SelectInput {
             max_depth,
             actions_left,
-            &BTreeSet::new(),
-            &BTreeSet::from([a.clone()]),
-            &BTreeSet::new(),
-        )
+            visited: BTreeSet::from([a.clone()]),
+            ..select_at(&routing_graph(&edges, rows, &writing()), &home)
+        })
     };
     let undeclared = [menu_row("fp-delete", None)];
     for (actions_left, max_depth) in [(0, 5), (10, 0), (10, 5)] {
@@ -3851,3 +3846,9 @@ async fn an_entry_cut_off_by_a_step_that_did_not_hold_is_counted_unroutable() {
 
 #[path = "explorer_guard_tests.rs"]
 mod guard;
+
+#[path = "explorer_select_tests.rs"]
+mod selection;
+
+#[path = "explorer_wait_tests.rs"]
+mod waits;
