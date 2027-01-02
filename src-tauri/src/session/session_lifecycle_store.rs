@@ -3119,7 +3119,7 @@ impl SessionLifecycleStore {
     }
 
     /// A crash resume of this exited session is still waiting for its turn:
-    /// restart its restore grace ([`RESTORABLE_PTY_EXIT_MS`]), so that a runner
+    /// restart its restore grace ([`restore_admissible`]), so that a runner
     /// that dies during the wait brings the session back. Only a row closed by
     /// its pane's death moves; an open row or one closed on purpose stays.
     pub fn keep_restorable(&self, claude_session_id: &str) {
@@ -3130,10 +3130,10 @@ impl SessionLifecycleStore {
                 return;
             }
         };
-        let Some(rec) = m
-            .get_mut(claude_session_id)
-            .filter(|r| r.state == "closed" && r.close_reason.as_deref() == Some("pty-exit"))
-        else {
+        let Some(rec) = m.get_mut(claude_session_id).filter(|r| {
+            r.state == "closed"
+                && matches!(r.close_reason.as_deref(), Some("pty-exit" | "poll-dead"))
+        }) else {
             return;
         };
         rec.closed_at = Some(Utc::now().timestamp_millis());
@@ -13901,23 +13901,28 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("terminal-sessions.json");
         let store = SessionLifecycleStore::open(&path).unwrap();
-        for (sid, reason) in [("died", "pty-exit"), ("user", "done")] {
+        for (sid, reason) in [
+            ("died", "pty-exit"),
+            ("polled", "poll-dead"),
+            ("user", "done"),
+        ] {
             store.record_open(rec(sid));
             store.record_close(sid, reason);
         }
         store.record_open(rec("open"));
         age_persisted_records(&store, &path, |m| {
-            for sid in ["died", "user"] {
+            for sid in ["died", "polled", "user"] {
                 m.get_mut(sid).unwrap().closed_at = Some(1_000);
             }
         });
         let store = SessionLifecycleStore::open(&path).unwrap();
-        for sid in ["died", "user", "open", "absent"] {
+        for sid in ["died", "polled", "user", "open", "absent"] {
             store.keep_restorable(sid);
         }
         // Read back from disk: the next runner is the one that needs it.
         let store = SessionLifecycleStore::open(&path).unwrap();
         assert!(store.get("died").unwrap().closed_at > Some(1_000));
+        assert!(store.get("polled").unwrap().closed_at > Some(1_000));
         assert_eq!(store.get("user").unwrap().closed_at, Some(1_000));
         assert_eq!(store.get("open").unwrap().closed_at, None);
     }

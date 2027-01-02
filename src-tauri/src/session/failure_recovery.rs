@@ -745,6 +745,9 @@ fn plan_for_with(
                 if record.finished_at.is_some() {
                     return Plan::Declined(SESSION_HAD_FINISHED.into());
                 }
+                // Read first: one taken from here on is not resumed
+                // ([`start_crash_resume`]).
+                let continuation = crate::agent_runtime::hosts_live_continuation(terminal_id);
                 if let Some(why) = continuation_not_to_resume(
                     terminal_id,
                     record,
@@ -771,7 +774,7 @@ fn plan_for_with(
                 );
                 Plan::PtyResume {
                     record: record.clone(),
-                    continuation: crate::agent_runtime::hosts_live_continuation(terminal_id),
+                    continuation,
                 }
             }
             RecoveryPolicy::Never
@@ -871,7 +874,7 @@ fn start_crash_resume<H, Fut>(
     spawn(Box::pin(async move {
         let sink = TauriFailureSink;
         match resumed.await {
-            Ok((new_terminal_id, _in_flight)) => {
+            Ok((new_terminal_id, in_flight)) => {
                 // First, and with no await before it: until then an exit of the
                 // new pane has no registration to report.
                 let prompt = resumed_prompt(continuation.as_ref());
@@ -887,6 +890,10 @@ fn start_crash_resume<H, Fut>(
                 if let Some(prompt) = prompt {
                     prompt_resumed_continuation(&new_terminal_id, prompt).await;
                 }
+                // A usage-limit hint is refused while the session is held, and
+                // a frozen screen sends only one: have it scanned again.
+                drop(in_flight);
+                crate::terminal::usage_limit::mark_due(&new_terminal_id);
             }
             Err(why) => {
                 if let Some(continuation) = continuation {
@@ -920,7 +927,10 @@ async fn prompt_resumed_continuation(terminal_id: &str, prompt: &str) {
         terminal_id,
         prompt,
         "crash-resumed continuation",
-        IdleWait::NUDGE,
+        IdleWait {
+            stand_down_on_limit: true,
+            ..IdleWait::NUDGE
+        },
     )
     .await
     {
@@ -3215,6 +3225,16 @@ mod tests {
             .build()
             .unwrap();
         let hosts = crate::agent_runtime::hosts_live_continuation;
+        /// The session's hold: notes whether its pane was the continuation
+        /// already when the hold ended.
+        struct Hold(String, Arc<std::sync::Mutex<Option<bool>>>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                *self.1.lock().unwrap() =
+                    Some(crate::agent_runtime::hosts_live_continuation(&self.0));
+            }
+        }
+        let released = Arc::new(std::sync::Mutex::new(None));
         let run = |registered: bool, succeeds: bool| {
             let sid = uuid::Uuid::new_v4().to_string();
             let (term, new) = (format!("term-{sid}"), format!("new-{sid}"));
@@ -3228,11 +3248,11 @@ mod tests {
                 );
             }
             let result = if succeeds {
-                Ok((new.clone(), ()))
+                Ok((new.clone(), Hold(new.clone(), Arc::clone(&released))))
             } else {
                 Err("no".to_string())
             };
-            let (mut given, mut task) = (None, None);
+            let (mut given, mut task) = (None, None::<ResumeTask>);
             start_crash_resume(
                 term.clone(),
                 "f".into(),
@@ -3244,12 +3264,9 @@ mod tests {
                 },
                 |t| task = Some(t),
             );
-            if succeeds {
-                if let Some(task) = task.take() {
-                    rt.block_on(task);
-                }
+            if let Some(task) = task {
+                rt.block_on(task);
             }
-            drop(task);
             assert!(!hosts(&term));
             (given == Some(gate), new)
         };
@@ -3257,6 +3274,7 @@ mod tests {
         let (given, new) = run(true, true);
         assert!(given, "the resumed pane is spawned with the gate");
         assert!(hosts(&new), "the new pane is the continuation");
+        assert_eq!(*released.lock().unwrap(), Some(true));
         crate::agent_runtime::deregister_continuation_for_test(&new);
 
         let (given, new) = run(true, false);

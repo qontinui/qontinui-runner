@@ -6271,8 +6271,7 @@ async fn post_work_unreported_fallback(
         dispatched_at: episode,
     } = gate.into();
     // The detail is [`work_unreported_detail`]'s one line — HOW the session
-    // ended, which is what lets coord re-deliver a crash and leave a deliberate
-    // end alone. Coord persists `work_unreported: <detail>`.
+    // ended, so a reader can tell a crash from a deliberate end. Coord persists `work_unreported: <detail>`.
     // Durable (a real outcome on a consumed row), on the same per-gate lane
     // as `spawned`, so a queued `spawned` stays ahead of it. Names the episode
     // the session was claimed under, when the poll told us — taken from the
@@ -6335,9 +6334,8 @@ async fn post_work_unreported_fallback(
 /// The two in-process producers above die with the runner, so without this the
 /// gate stays `spawned` forever — and a supersession loser is refused forever
 /// behind it. Unlike [`post_work_unreported_fallback`] this carries a detail in
-/// the exit-class grammar proposed by runner#1902 (`exit=crashed …`, both that
-/// PR and coord#2729 still open), so the lost work can be re-delivered once
-/// coord#2729 lands. It posts under the record's STORED consuming device id,
+/// the exit-class grammar (`exit=crashed …`), so the lost work is told apart
+/// from a deliberate end. It posts under the record's STORED consuming device id,
 /// never this boot's.
 ///
 /// Same safety as the fallback: coord admits one `spawned → work_*` transition,
