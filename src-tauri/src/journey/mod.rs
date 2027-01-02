@@ -21,7 +21,8 @@
 //! - [`routes`]    `GET /apps/{app_id}/journey/*` — the Phase 2 query door
 //!   and the Phase 4 `edge-timing` read
 //! - [`explorer`]  `POST /apps/{app_id}/journey/explore` — the Phase 3
-//!   budgeted, D4-safe explorer and its `journey_explorations` row
+//!   budgeted, D4-safe explorer and its `journey_explorations` row — and
+//!   `POST /apps/{app_id}/journey/explore/stop`, which ends a run early
 //! - [`observe`]   `POST /apps/{app_id}/journey/observe` — Phase 3 passive
 //!   real-session capture
 //! - `route_coverage` (test) every POST route under `/ui-bridge` is classified

@@ -340,7 +340,11 @@ async fn an_edge_is_replayed_from_its_own_node_only() {
     let (_, path) = hops(&graph, &page_node("home").key(), &page_node("A").key()).unwrap();
     for (at, expected, actions) in [("R", Replayed::NotThere, 0), ("home", Replayed::Arrived, 1)] {
         app.current = Some(at.into());
-        let mut run = Run::new(&mut app, request(home(), 60, 5, 60).budget);
+        let mut run = Run::new(
+            &mut app,
+            request(home(), 60, 5, 60).budget,
+            CancellationToken::new(),
+        );
         let Ok(_) = run.look().await else {
             panic!("no look at {at}")
         };

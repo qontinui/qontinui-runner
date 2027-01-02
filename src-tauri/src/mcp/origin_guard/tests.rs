@@ -2509,10 +2509,11 @@ const EVERY_POLICY: [&str; 5] = [
 const EXTENSION: &str = "chrome-extension://abcdefghijklmnop";
 const OBSERVE_PATH: &str = "/apps/qontinui-web/journey/observe";
 const EXPLORE_PATH: &str = "/apps/qontinui-web/journey/explore";
+const EXPLORE_STOP_PATH: &str = "/apps/qontinui-web/journey/explore/stop";
 
-/// The two journey POST routes at their real patterns, behind `h`'s guard.
+/// The three journey POST routes at their real patterns, behind `h`'s guard.
 fn journey_post_router(h: &Harness, calls: &Calls) -> Router {
-    let (o, e) = (calls.clone(), calls.clone());
+    let (o, e, s) = (calls.clone(), calls.clone(), calls.clone());
     apply(
         Router::new()
             .route(
@@ -2532,6 +2533,16 @@ fn journey_post_router(h: &Harness, calls: &Calls) -> Router {
                     async move {
                         e.hit("explore");
                         "explored"
+                    }
+                }),
+            )
+            .route(
+                "/apps/{app_id}/journey/explore/stop",
+                post(move || {
+                    let s = s.clone();
+                    async move {
+                        s.hit("explore stop");
+                        "asked to stop"
                     }
                 }),
             ),
@@ -2618,35 +2629,48 @@ async fn journey_observe_is_refused_to_foreign_and_extension_under_every_policy(
     }
 }
 
-/// The explore route is a door: Foreign, Extension and Trusted are all refused
-/// at it under every route policy, the dev frontend's grace included.
+/// The explore route and its stop are doors: Foreign, Extension and Trusted are
+/// all refused at them under every route policy, the dev frontend's grace
+/// included.
 #[tokio::test]
 async fn journey_explore_is_a_door_refused_to_foreign_and_trusted_under_every_policy() {
-    assert!(is_credential_door("POST", "/apps/{app_id}/journey/explore"));
-    assert!(
-        !listed(TRUSTED_DOOR_GRACE, "POST", "/apps/{app_id}/journey/explore"),
-        "no origin keeps it through the grace"
-    );
+    for route in [
+        "/apps/{app_id}/journey/explore",
+        "/apps/{app_id}/journey/explore/stop",
+    ] {
+        assert!(is_credential_door("POST", route), "{route}");
+        assert!(
+            !listed(TRUSTED_DOOR_GRACE, "POST", route),
+            "no origin keeps {route} through the grace"
+        );
+    }
     for policy in EVERY_POLICY {
         let h = harness(policy);
         let calls = Calls::default();
         let router = journey_post_router(&h, &calls);
-        for origin in [EVIL, WEB, EXTENSION] {
-            let (status, body) =
-                journey_post(&router, &h, EXPLORE_PATH, &[("origin", origin)]).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{policy} {origin}: {body}");
-            let v: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(
-                v["context"]["reason"], "refused_credential_door",
-                "{policy} {origin}"
-            );
+        for path in [EXPLORE_PATH, EXPLORE_STOP_PATH] {
+            for origin in [EVIL, WEB, EXTENSION] {
+                let (status, body) = journey_post(&router, &h, path, &[("origin", origin)]).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{policy} {path} {origin}: {body}"
+                );
+                let v: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    v["context"]["reason"], "refused_credential_door",
+                    "{policy} {path} {origin}"
+                );
+            }
         }
-        assert_eq!(calls.get("explore"), 0, "{policy}: no handler ran");
+        for handler in ["explore", "explore stop"] {
+            assert_eq!(calls.get(handler), 0, "{policy}: {handler} ran");
+        }
     }
 }
 
 /// Everything the two refusals above must leave alone: NonBrowser and
-/// FirstParty reach both routes, and Trusted still reaches observe, under
+/// FirstParty reach all three routes, and Trusted still reaches observe, under
 /// every route policy.
 #[tokio::test]
 async fn journey_routes_admit_non_browser_and_first_party_and_observe_admits_trusted() {
@@ -2669,8 +2693,15 @@ async fn journey_routes_admit_non_browser_and_first_party_and_observe_admits_tru
                 StatusCode::OK,
                 "{policy} explore {headers:?}: {body}"
             );
-            assert_eq!(calls.get("observe"), i + 1, "{policy}");
-            assert_eq!(calls.get("explore"), i + 1, "{policy}");
+            let (status, body) = journey_post(&router, &h, EXPLORE_STOP_PATH, headers).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{policy} explore stop {headers:?}: {body}"
+            );
+            for handler in ["observe", "explore", "explore stop"] {
+                assert_eq!(calls.get(handler), i + 1, "{policy} {handler}");
+            }
         }
         let (status, body) = journey_post(&router, &h, OBSERVE_PATH, &[("origin", WEB)]).await;
         assert_eq!(status, StatusCode::OK, "{policy} trusted observe: {body}");

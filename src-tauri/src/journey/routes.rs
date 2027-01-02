@@ -13,8 +13,8 @@
 //! | `frontier` | `node`? + filter | `JourneyFrontier` |
 //! | `edge-timing` | `from`, `to` + filter | [`JourneyEdgeTimingAnswer`] |
 //!
-//! Plan Phase 3 adds two POSTs, mounted here and documented in their modules:
-//! `explore` ([`super::explorer`]) and `observe` ([`super::observe`]).
+//! Three POSTs are mounted here and documented in their modules: `explore` and
+//! `explore/stop` ([`super::explorer`]), and `observe` ([`super::observe`]).
 //!
 //! "filter" is `?since=<RFC 3339>&app_version=<v>&run_kind=<agent_action|explorer|passive_session>`;
 //! any other parameter is a 400, so a misspelt filter can never be silently
@@ -1112,6 +1112,10 @@ pub fn router() -> axum::Router<Arc<ApiState>> {
         .route(
             "/apps/{app_id}/journey/explore",
             post(super::explorer::post_explore),
+        )
+        .route(
+            "/apps/{app_id}/journey/explore/stop",
+            post(super::explorer::post_explore_stop),
         )
         .route(
             "/apps/{app_id}/journey/observe",

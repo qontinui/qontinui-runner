@@ -434,6 +434,8 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // Starts an hour-long run that drives the app and writes the journey
     // ledger (`journey::explorer`). Its callers are agents and the webview.
     "POST /apps/{app_id}/journey/explore",
+    // Ends such a run early. Same callers.
+    "POST /apps/{app_id}/journey/explore/stop",
     "POST /reflection/trigger/{task_run_id}",
     "POST /execute-action",
     "POST /gui-config/start-executor",

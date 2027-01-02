@@ -139,6 +139,19 @@
 //! NEW route, or a redirect passed through, that holds for two peeks is recorded
 //! as where the action led.
 //!
+//! ## Stopping a run
+//!
+//! A run outlives the client that started it, so it has a stop door of its own
+//! ([`post_explore_stop`]). A stop is cooperative. The run reads the request at
+//! the top of every iteration, immediately before every action, and during the
+//! waits its own looks make for an action to settle. An action or a snapshot in
+//! flight is never cut off. The closing look never reads the request: it waits
+//! out what is left of the last action's settle and closes its edge.
+//!
+//! The run then ends `frontier_unsettled` with [`Unsettled::stopped_on_request`];
+//! one that had already ended for another reason keeps that reason, and one that
+//! had not yet stood on a node writes no row ([`NoRowKind::Stopped`]).
+//!
 //! ## Auth wall
 //!
 //! The explorer drives whatever session the connected app already has; it
@@ -162,6 +175,7 @@ use qontinui_types::journey::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
 
 use crate::mcp::types::ApiState;
 
@@ -177,7 +191,8 @@ mod runs;
 mod select;
 
 use record::{assemble, persist, persist_bounded, PersistenceState};
-use runs::{run_detached, RunGuard};
+pub use runs::post_explore_stop;
+use runs::{already_running, run_detached, RunGuard};
 pub use select::NotActivated;
 use select::{
     entry_key, graph_around, routing_graph, select_next, Choice, Distances, EntryKey, SelectInput,
@@ -557,8 +572,8 @@ pub enum StopReason {
     FrontierExhausted,
     /// No entry was left to pick, yet the frontier is NOT known to be
     /// exhausted: the run ended with activatable frontier it could not read,
-    /// route or activate. An UNKNOWN, named as one — the answer's
-    /// [`Unsettled`] block and `stopExplanation` say which.
+    /// route or activate, or was asked to stop. An UNKNOWN, named as one — the
+    /// answer's [`Unsettled`] block and `stopExplanation` say which.
     FrontierUnsettled,
     AppUnreachable,
     AuthWall,
@@ -692,6 +707,10 @@ pub struct Unsettled {
     /// The app ANSWERED a snapshot with a failure, so where it was and what
     /// it offered were not read. It is reachable — never `app_unreachable`.
     pub snapshot_refused_by_app: bool,
+    /// The run ended because it was asked to ([`post_explore_stop`]), with
+    /// whatever frontier it had not got to. `false` when it was asked to after
+    /// it had already ended for another reason.
+    pub stopped_on_request: bool,
 }
 
 impl Unsettled {
@@ -712,6 +731,7 @@ impl Unsettled {
             || self.ledger_write_failures > 0
             || self.action_outcome_unknown
             || self.snapshot_outcome_unknown
+            || self.stopped_on_request
     }
 }
 
@@ -747,7 +767,7 @@ pub(crate) fn settle_stop(
              {} unreadable row(s), exhaustion unconfirmed: {}, entr(ies) open at the \
              confirming read: {}, closing look failed: {}, {} action event(s) dropped, snapshot \
              refused by the app: {}, ledger not writing: {}, {} journey write(s) failed, action \
-             outcome unknown: {}, snapshot outcome unknown: {}",
+             outcome unknown: {}, snapshot outcome unknown: {}, stopped on request: {}",
             u.unroutable,
             u.component_actions,
             u.attempts_failed,
@@ -763,7 +783,8 @@ pub(crate) fn settle_stop(
             u.ledger_not_writing,
             u.ledger_write_failures,
             u.action_outcome_unknown,
-            u.snapshot_outcome_unknown
+            u.snapshot_outcome_unknown,
+            u.stopped_on_request
         )),
     )
 }
@@ -1038,6 +1059,9 @@ pub(crate) enum NoRowKind {
     /// for an answer it could not read or an app or producer it could not
     /// ask). Nothing was acted on.
     StartCheck(StatusCode),
+    /// The run was asked to stop before it stood on any node: nothing was
+    /// explored, so no stop word is true. A 409.
+    Stopped,
 }
 
 /// A run that ended without a row.
@@ -1052,6 +1076,8 @@ pub(crate) struct NoRow {
 struct Run<'a, D: ExploreDriver> {
     d: &'a mut D,
     budget: ExploreBudget,
+    /// Cancelled when the run is asked to stop.
+    stop: CancellationToken,
     /// The start node's key, once the run has one.
     start_key: Option<String>,
     spent_actions: u32,
@@ -1170,11 +1196,12 @@ impl LookDeadline {
 }
 
 impl<'a, D: ExploreDriver> Run<'a, D> {
-    fn new(d: &'a mut D, budget: ExploreBudget) -> Self {
+    fn new(d: &'a mut D, budget: ExploreBudget, stop: CancellationToken) -> Self {
         let write_failures_at_start = d.ledger_write_failures();
         Self {
             d,
             budget,
+            stop,
             start_key: None,
             spent_actions: 0,
             spent_depth: 0,
@@ -1221,6 +1248,44 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
             return Err(self.time_up());
         }
         Ok(())
+    }
+
+    /// The halt of a run that was asked to stop.
+    fn stopped(&mut self) -> Halt {
+        self.unsettled.stopped_on_request = true;
+        if self.visited.is_empty() {
+            return Halt::NoRow(
+                NoRowKind::Stopped,
+                "it was asked to stop before it stood on any node".into(),
+            );
+        }
+        Halt::Stop(
+            StopReason::FrontierUnsettled,
+            "the run was asked to stop, so the frontier it had not got to is left open".into(),
+        )
+    }
+
+    fn check_stop(&mut self) -> Result<(), Halt> {
+        if self.stop.is_cancelled() {
+            return Err(self.stopped());
+        }
+        Ok(())
+    }
+
+    /// Give the app `wait`, and answer how much of it passed. Less than `wait`
+    /// only when the run was asked to stop during one of its own looks; the
+    /// closing look, which closes the last action's edge, waits regardless.
+    async fn wait_in_look(&mut self, dl: LookDeadline, wait: Duration) -> Duration {
+        if !dl.budget_bound {
+            self.d.settle(wait).await;
+            return wait;
+        }
+        let began = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => began.elapsed().min(wait),
+            () = self.d.settle(wait) => wait,
+        }
     }
 
     /// A wait inside a look ran out of its deadline. When the deadline was
@@ -1331,15 +1396,19 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
     }
 
     /// Wait what is owed of the last action's settle, within what is left of
-    /// `dl`. A wait `dl` cut short keeps the rest owed and refuses the look:
-    /// looking early would close the edge on a page that had not settled.
+    /// `dl`. A wait cut short, by `dl` or by a stop request, keeps the rest owed
+    /// and refuses the look: looking early would close the edge on a page that
+    /// had not settled.
     async fn settle_within(&mut self, dl: LookDeadline) -> Result<(), Halt> {
         if self.settle_owed.is_zero() {
             return Ok(());
         }
         let wait = self.settle_owed.min(dl.left());
-        self.d.settle(wait).await;
-        self.settle_owed -= wait;
+        let waited = self.wait_in_look(dl, wait).await;
+        self.settle_owed -= waited;
+        if waited < wait {
+            return Err(self.stopped());
+        }
         if self.settle_owed.is_zero() {
             Ok(())
         } else {
@@ -1355,7 +1424,7 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
 
     /// Hold the look back until two consecutive peeks show the same NEW page (the
     /// module's Settling section), up to what is owed of [`CHANGE_WAIT`]. A wait
-    /// `dl` cut short keeps the rest owed and refuses the look, as
+    /// cut short keeps the rest owed and refuses the look, as
     /// [`Self::settle_within`].
     async fn await_change(&mut self, dl: LookDeadline) -> Result<(), Halt> {
         // The last peek, when it showed another page than before the action.
@@ -1387,8 +1456,11 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
             if wait.is_zero() {
                 return Err(self.wait_ran_out(dl, "the wait for the page to change"));
             }
-            self.d.settle(wait).await;
-            self.change_owed = self.change_owed.saturating_sub(wait);
+            let waited = self.wait_in_look(dl, wait).await;
+            self.change_owed = self.change_owed.saturating_sub(waited);
+            if waited < wait {
+                return Err(self.stopped());
+            }
         }
         self.change_owed = Duration::ZERO;
         Ok(())
@@ -1530,6 +1602,7 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         };
         self.mark = Some(now.mark);
         self.check_time()?;
+        self.check_stop()?;
         self.act(&element_id, target.action)
             .await
             .map(Checked::Fired)
@@ -1667,6 +1740,7 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
                 .flatten()
                 .map(|now| now.mark);
         }
+        self.check_stop()?;
         self.spend();
         let answered = self.d.navigate(url).await;
         self.settle_owed = ACTION_SETTLE;
@@ -1709,12 +1783,14 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
     }
 }
 
-/// Run the exploration.
+/// Run the exploration, until `stop` is cancelled at the latest (the module's
+/// "Stopping a run" section).
 pub(crate) async fn explore<D: ExploreDriver>(
     d: &mut D,
     request: &ExploreRequest,
+    stop: &CancellationToken,
 ) -> Result<LoopOutcome, NoRow> {
-    let mut run = Run::new(d, request.budget);
+    let mut run = Run::new(d, request.budget, stop.clone());
     // The explorer's cursor outlives a run: its last node is the previous
     // run's. Forget it first — ONCE, for every start: a URL start acts BEFORE
     // any look, so its start navigation's edge must run from the unknown
@@ -1930,6 +2006,9 @@ async fn explore_inner<D: ExploreDriver>(
         // Whatever brought the loop back here — a `continue` out of an
         // attempt or a finished action — no attempt is in flight any more.
         run.in_flight = None;
+        if let Err(h) = run.check_stop() {
+            return h;
+        }
         // An iteration after an action contacts the app first: the snapshot
         // is the liveness proof, taken BEFORE the frontier is consulted (and
         // the final look in `explore` confirms an exhausted frontier), so a
@@ -2597,7 +2676,9 @@ pub(crate) async fn registered_target(
 /// - 502: the app's answer to the start URL, the first snapshot, or the node
 ///   start check's snapshot could not be read (no row);
 /// - 404: no app is registered under this id ([`registered_target`]);
-/// - 409: a run is already exploring this app;
+/// - 409: a run is already exploring this app, and `runId` names it, which is
+///   what [`post_explore_stop`] takes; or, with `stoppedOnRequest`, this run was
+///   asked to stop before it stood on any node (no row);
 /// - 503: the journey ledger is not `writing` (the explorer has no private
 ///   write path, so a run would add nothing), the runner itself failed
 ///   mid-run (no row is written: none of the seven stop reasons is true), or
@@ -2607,7 +2688,8 @@ pub(crate) async fn registered_target(
 ///   written.
 ///
 /// The run is not tied to this request ([`run_detached`]): a client that
-/// disconnects does not stop it, and its row is still written.
+/// disconnects does not stop it, and its row is still written. What stops it
+/// early is [`post_explore_stop`].
 pub async fn post_explore(
     State(state): State<Arc<ApiState>>,
     Path(app_id): Path<String>,
@@ -2640,16 +2722,55 @@ pub async fn post_explore(
         )
             .into_response();
     }
-    let Some(guard) = RunGuard::claim(&app_id) else {
-        return Refusal(
-            StatusCode::CONFLICT,
-            format!("an exploration of {app_id} is already running"),
-        )
-        .into_response();
-    };
     let run_id = uuid::Uuid::new_v4().to_string();
-    let run = run_and_persist(state, app_id, request, run_id.clone());
+    let guard = match RunGuard::claim(&app_id, &run_id) {
+        Ok(g) => g,
+        Err(running) => return already_running(&app_id, &running),
+    };
+    let run = run_and_persist(state, app_id, request, run_id.clone(), guard.stop_token());
     run_detached(guard, run_id, run).await
+}
+
+/// The answer of a run that ended without a row.
+fn no_row_answer(run_id: &str, app_id: &str, no_row: &NoRow) -> Response {
+    let (status, what) = match no_row.kind {
+        NoRowKind::Internal => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the exploration stopped on a runner-side failure",
+        ),
+        NoRowKind::StartRefused => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the exploration could not start",
+        ),
+        NoRowKind::StartUnknown => (StatusCode::BAD_GATEWAY, "the exploration could not start"),
+        NoRowKind::StartCheck(status) => (status, "the node start was refused"),
+        NoRowKind::Stopped => (
+            StatusCode::CONFLICT,
+            "the exploration was stopped before it began",
+        ),
+    };
+    tracing::warn!(
+        run_id = %run_id,
+        app_id = %app_id,
+        status = status.as_u16(),
+        spent_actions = no_row.spent_actions,
+        edges_added = no_row.edge_events.enqueued,
+        "journey exploration ended without a row: {what}: {}",
+        no_row.detail
+    );
+    (
+        status,
+        Json(json!({
+            "error": format!("{what}: {}", no_row.detail),
+            "runId": run_id,
+            "spentActions": no_row.spent_actions,
+            "edgesAdded": no_row.edge_events.enqueued,
+            "edgeEventsDropped": no_row.edge_events.dropped,
+            "persisted": false,
+            "stoppedOnRequest": no_row.kind == NoRowKind::Stopped,
+        })),
+    )
+        .into_response()
 }
 
 /// One exploration, start to its answer, with its row persisted.
@@ -2658,6 +2779,7 @@ async fn run_and_persist(
     app_id: String,
     request: ExploreRequest,
     run_id: String,
+    stop: CancellationToken,
 ) -> Response {
     let started_at = chrono::Utc::now();
     let mut driver = LiveDriver {
@@ -2666,45 +2788,9 @@ async fn run_and_persist(
         run: ExplorerRun::new(run_id.clone()),
         started: Instant::now(),
     };
-    let outcome = match explore(&mut driver, &request).await {
+    let outcome = match explore(&mut driver, &request, &stop).await {
         Ok(o) => o,
-        Err(no_row) => {
-            let (status, what) = match no_row.kind {
-                NoRowKind::Internal => (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "the exploration stopped on a runner-side failure",
-                ),
-                NoRowKind::StartRefused => (
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "the exploration could not start",
-                ),
-                NoRowKind::StartUnknown => {
-                    (StatusCode::BAD_GATEWAY, "the exploration could not start")
-                }
-                NoRowKind::StartCheck(status) => (status, "the node start was refused"),
-            };
-            tracing::warn!(
-                run_id = %run_id,
-                app_id = %app_id,
-                status = status.as_u16(),
-                spent_actions = no_row.spent_actions,
-                edges_added = no_row.edge_events.enqueued,
-                "journey exploration ended without a row: {what}: {}",
-                no_row.detail
-            );
-            return (
-                status,
-                Json(json!({
-                    "error": format!("{what}: {}", no_row.detail),
-                    "runId": run_id,
-                    "spentActions": no_row.spent_actions,
-                    "edgesAdded": no_row.edge_events.enqueued,
-                    "edgeEventsDropped": no_row.edge_events.dropped,
-                    "persisted": false,
-                })),
-            )
-                .into_response();
-        }
+        Err(no_row) => return no_row_answer(&run_id, &app_id, &no_row),
     };
     let mut result = assemble(
         run_id,

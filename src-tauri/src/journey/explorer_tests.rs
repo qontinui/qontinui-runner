@@ -194,8 +194,9 @@ struct SimApp {
     /// Peeks the run took, and whether the app's answer to one is unreadable.
     peeks: usize,
     peeks_unreadable: bool,
-    /// How long a peek takes to answer (tokio time).
+    /// How long a peek, and an activation, takes to answer (tokio time).
     peek_delay: Duration,
+    activate_delay: Duration,
     /// The element each activation reached, as the page showed it then.
     clicked: Vec<Value>,
     /// What changes in the app right after this many snapshots: between a look
@@ -224,6 +225,8 @@ enum Change {
     Url(String, String),
     /// The app cannot be read for this long.
     Blackout(Duration),
+    /// The run is asked to stop.
+    Stop(CancellationToken),
 }
 
 fn page_node(spec: &str) -> JourneyNode {
@@ -310,6 +313,7 @@ impl SimApp {
             peeks: 0,
             peeks_unreadable: false,
             peek_delay: Duration::ZERO,
+            activate_delay: Duration::ZERO,
             clicked: Vec::new(),
             after_snapshot: BTreeMap::new(),
             routes: BTreeMap::new(),
@@ -350,6 +354,26 @@ impl SimApp {
                 self.urls.insert(url, page);
             }
             Change::Blackout(how_long) => self.blackout = how_long,
+            Change::Stop(stop) => stop.cancel(),
+        }
+    }
+
+    /// What the app does by itself while `time` passes.
+    fn pass(&mut self, time: Duration) {
+        self.blackout = self.blackout.saturating_sub(time);
+        if let Some((to, needs)) = self.transition_in_flight.take() {
+            if time >= needs {
+                self.current = Some(to);
+            } else {
+                self.transition_in_flight = Some((to, needs - time));
+            }
+        }
+        for (needs, change) in std::mem::take(&mut self.landing) {
+            if time >= needs {
+                self.apply(change);
+            } else {
+                self.landing.push((needs - time, change));
+            }
         }
     }
 
@@ -491,6 +515,19 @@ impl SimApp {
     }
 }
 
+/// A wait of the simulated app. When it ends, by being cut short too, the time
+/// that passed has passed in the app.
+struct Passing<'a> {
+    app: &'a mut SimApp,
+    since: tokio::time::Instant,
+}
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        self.app.pass(self.since.elapsed());
+    }
+}
+
 #[async_trait::async_trait]
 impl ExploreDriver for SimApp {
     async fn snapshot(&mut self) -> Result<Value, DriveFailure> {
@@ -568,6 +605,9 @@ impl ExploreDriver for SimApp {
             return Err(DriveFailure::Unreachable("connection refused".into()));
         }
         self.clock += self.tick;
+        if !self.activate_delay.is_zero() {
+            tokio::time::sleep(self.activate_delay).await;
+        }
         if self.activation_unknown_at == Some(self.activations.len()) {
             // It may have acted; its answer could not be read. Here it did
             // not: the app stays put and no edge opens.
@@ -697,24 +737,14 @@ impl ExploreDriver for SimApp {
     /// tests run on a paused clock), so the suite stays fast.
     async fn settle(&mut self, wait: Duration) {
         self.settles.push(wait);
-        self.blackout = self.blackout.saturating_sub(wait);
-        if let Some((to, needs)) = self.transition_in_flight.take() {
-            if wait >= needs {
-                self.current = Some(to);
-            } else {
-                self.transition_in_flight = Some((to, needs - wait));
-            }
+        if self.tokio_clock.is_none() {
+            return self.pass(wait);
         }
-        for (needs, change) in std::mem::take(&mut self.landing) {
-            if wait >= needs {
-                self.apply(change);
-            } else {
-                self.landing.push((needs - wait, change));
-            }
-        }
-        if self.tokio_clock.is_some() {
-            tokio::time::sleep(wait).await;
-        }
+        let _passing = Passing {
+            since: tokio::time::Instant::now(),
+            app: self,
+        };
+        tokio::time::sleep(wait).await;
     }
 
     async fn current_node(&mut self, deadline: Duration) -> Result<NodeReading, BarrierMiss> {
@@ -808,7 +838,9 @@ fn home() -> ExploreStart {
 async fn run(app: &mut SimApp, req: &ExploreRequest) -> LoopOutcome {
     app.stood_on.clear();
     app.exposed.clear();
-    explore(app, req).await.expect("no runner-side abort")
+    explore(app, req, &CancellationToken::new())
+        .await
+        .expect("no runner-side abort")
 }
 
 /// What an earned exhaustion's measures read: confirmed, nothing open, the
@@ -1406,6 +1438,10 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
             snapshot_refused_by_app: true,
             ..Default::default()
         },
+        Unsettled {
+            stopped_on_request: true,
+            ..Default::default()
+        },
     ] {
         let (reason, why) = settle_stop(StopReason::FrontierExhausted, &unsettled);
         assert_eq!(reason, StopReason::FrontierUnsettled, "{unsettled:?}");
@@ -1967,9 +2003,13 @@ async fn the_work_after_a_stop_is_bounded() {
 async fn a_dropped_snapshot_event_is_an_unknown_node_never_a_match() {
     let mut app = SimApp::site();
     app.drop_snapshot_events_from = Some(2);
-    let no_row = explore(&mut app, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("a stale node must not be explored against");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("a stale node must not be explored against");
     assert_eq!(no_row.kind, NoRowKind::Internal);
     assert!(no_row.detail.contains("stale"), "{}", no_row.detail);
 }
@@ -1980,6 +2020,7 @@ async fn a_start_url_the_app_refuses_is_no_row_not_app_unreachable() {
     let no_row = explore(
         &mut app,
         &request(ExploreStart::Url("/nope".into()), 5, 1, 60),
+        &CancellationToken::new(),
     )
     .await
     .expect_err("the app answered: not unreachable");
@@ -2057,15 +2098,19 @@ async fn edges_added_counts_what_the_queue_took_and_drops_are_reported() {
 
 #[test]
 fn a_second_run_on_the_same_app_is_refused_until_the_first_ends() {
-    let first = RunGuard::claim("guard-test-app").expect("free");
-    assert!(
-        RunGuard::claim("guard-test-app").is_none(),
-        "a 409 for the second"
+    let first = RunGuard::claim("guard-test-app", "first").expect("free");
+    assert_eq!(
+        RunGuard::claim("guard-test-app", "second").expect_err("a 409 for the second"),
+        "first",
+        "which names the run that holds the app"
     );
-    assert!(RunGuard::claim("guard-test-other").is_some(), "per app");
+    assert!(
+        RunGuard::claim("guard-test-other", "second").is_ok(),
+        "per app"
+    );
     drop(first);
     assert!(
-        RunGuard::claim("guard-test-app").is_some(),
+        RunGuard::claim("guard-test-app", "second").is_ok(),
         "released on drop"
     );
 }
@@ -2206,9 +2251,13 @@ async fn a_barrier_the_time_budget_cut_short_is_budget_time_and_a_look_shares_on
     app.on_tokio_clock();
     app.barrier_delay = Duration::from_secs(4);
     let started = tokio::time::Instant::now();
-    let o = explore(&mut app, &request(home(), 60, 5, 6))
-        .await
-        .expect("the budget ran out: a row, not a runner failure");
+    let o = explore(
+        &mut app,
+        &request(home(), 60, 5, 6),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("the budget ran out: a row, not a runner failure");
     assert_eq!(
         o.stopped_because,
         StopReason::BudgetTime,
@@ -2231,9 +2280,13 @@ async fn a_barrier_that_times_out_with_budget_left_is_a_runner_failure_without_a
     let mut app = SimApp::site();
     app.on_tokio_clock();
     app.barrier_delay = BARRIER_TIMEOUT + Duration::from_secs(1);
-    let no_row = explore(&mut app, &request(home(), 60, 5, 120))
-        .await
-        .expect_err("a stuck producer is not a budget stop");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 120),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("a stuck producer is not a budget stop");
     assert_eq!(no_row.kind, NoRowKind::Internal);
     assert!(
         no_row.detail.contains("did not answer"),
@@ -2278,9 +2331,13 @@ async fn a_snapshot_the_app_answered_with_a_failure_is_never_app_unreachable() {
     // At the very first look nothing was explored: no row, a 422.
     let mut app = SimApp::site();
     app.snapshot_refused_from = Some(0);
-    let no_row = explore(&mut app, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("no stop word is true of a run that never began");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("no stop word is true of a run that never began");
     assert_eq!(no_row.kind, NoRowKind::StartRefused);
 }
 
@@ -2669,9 +2726,13 @@ async fn a_snapshot_whose_answer_could_not_be_read_is_unsettled_or_no_row() {
     // At the first look: nothing explored, no row (502).
     let mut app = SimApp::site();
     app.snapshot_unknown_from = Some(0);
-    let no_row = explore(&mut app, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("no stop word is true of a run that never began");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("no stop word is true of a run that never began");
     assert_eq!(no_row.kind, NoRowKind::StartUnknown);
 }
 
@@ -2679,9 +2740,13 @@ async fn a_snapshot_whose_answer_could_not_be_read_is_unsettled_or_no_row() {
 async fn a_start_url_whose_answer_could_not_be_read_is_no_row() {
     let mut app = SimApp::site();
     app.navigation_unknown = true;
-    let no_row = explore(&mut app, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("nothing explored, outcome unknown");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("nothing explored, outcome unknown");
     assert_eq!(no_row.kind, NoRowKind::StartUnknown);
     assert!(
         no_row.detail.contains("could not be read"),
@@ -2773,9 +2838,13 @@ async fn a_url_start_never_runs_its_first_edge_from_the_previous_runs_node() {
 async fn a_producer_that_cannot_forget_the_position_is_a_runner_failure_without_a_row() {
     let mut app = SimApp::site();
     app.forget_fails = true;
-    let no_row = explore(&mut app, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("no action is taken from a stale position");
+    let no_row = explore(
+        &mut app,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("no action is taken from a stale position");
     assert_eq!(no_row.kind, NoRowKind::Internal);
     assert_eq!(app.navigations, 0, "nothing was acted on");
 }
@@ -2822,9 +2891,13 @@ async fn a_runner_side_failure_is_no_row_never_app_unreachable() {
         }
     }
     let mut d = BrokenRunner(SimApp::site());
-    let no_row = explore(&mut d, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("a runner-side failure says nothing about the app");
+    let no_row = explore(
+        &mut d,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("a runner-side failure says nothing about the app");
     assert_eq!(no_row.kind, NoRowKind::Internal);
     assert!(no_row.detail.contains("not JSON"), "{}", no_row.detail);
 }
@@ -2913,6 +2986,7 @@ async fn a_node_start_check_takes_no_action_when_the_producer_cannot_forget() {
     let no_row = explore(
         &mut app,
         &request(ExploreStart::Node(page_node("home").key()), 60, 5, 60),
+        &CancellationToken::new(),
     )
     .await
     .expect_err("no snapshot is taken from a stale position");
@@ -2936,6 +3010,7 @@ async fn a_node_start_is_checked_inside_the_run_after_its_one_forget() {
     let no_row = explore(
         &mut app,
         &request(ExploreStart::Node(page_node("nowhere").key()), 60, 5, 60),
+        &CancellationToken::new(),
     )
     .await
     .expect_err("an unobserved start node is not a reachable start");
@@ -2965,6 +3040,7 @@ async fn a_node_start_is_checked_inside_the_run_after_its_one_forget() {
     let no_row = explore(
         &mut app,
         &request(ExploreStart::Node(page_node("home").key()), 60, 5, 60),
+        &CancellationToken::new(),
     )
     .await
     .unwrap_err();
@@ -3333,9 +3409,13 @@ async fn a_runner_rejected_action_ends_the_run_without_a_row_never_app_unreachab
         }
     }
     let mut d = RejectingRunner(SimApp::site());
-    let no_row = explore(&mut d, &request(home(), 60, 5, 60))
-        .await
-        .expect_err("a runner rejection says nothing about the app");
+    let no_row = explore(
+        &mut d,
+        &request(home(), 60, 5, 60),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("a runner rejection says nothing about the app");
     assert_eq!(no_row.kind, NoRowKind::Internal);
     assert!(no_row.detail.contains("rejected"), "{}", no_row.detail);
 }
@@ -3424,7 +3504,7 @@ async fn a_client_that_disconnects_does_not_stop_the_run_and_the_claim_lasts_unt
     let finished = Arc::new(AtomicBool::new(false));
     let (run_release, run_finished) = (Arc::clone(&release), Arc::clone(&finished));
     let mut request = Box::pin(run_detached(
-        RunGuard::claim(app).expect("nothing holds this app"),
+        RunGuard::claim(app, "run").expect("nothing holds this app"),
         "run".into(),
         async move {
             run_release.notified().await;
@@ -3438,13 +3518,13 @@ async fn a_client_that_disconnects_does_not_stop_the_run_and_the_claim_lasts_unt
         .is_err());
     drop(request);
     assert!(
-        RunGuard::claim(app).is_none(),
+        RunGuard::claim(app, "another").is_err(),
         "the run still holds the app"
     );
 
     release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while RunGuard::claim(app).is_none() {
+        while RunGuard::claim(app, "another").is_err() {
             tokio::task::yield_now().await;
         }
     })
@@ -3460,7 +3540,7 @@ async fn a_panicking_run_answers_a_500_and_releases_its_claim() {
         panic!("a run that panics")
     }
     let app = "explore-run-detached-panic";
-    let guard = RunGuard::claim(app).expect("nothing holds this app");
+    let guard = RunGuard::claim(app, "run").expect("nothing holds this app");
     let answer = run_detached(guard, "the-run-id".into(), async { panicking_run() }).await;
     assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let bytes = axum::body::to_bytes(answer.into_body(), 1 << 16)
@@ -3468,7 +3548,10 @@ async fn a_panicking_run_answers_a_500_and_releases_its_claim() {
         .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["runId"], "the-run-id");
-    assert!(RunGuard::claim(app).is_some(), "the claim was released");
+    assert!(
+        RunGuard::claim(app, "another").is_ok(),
+        "the claim was released"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3685,9 +3768,13 @@ async fn a_node_start_check_never_outlasts_the_time_budget() {
     app.on_tokio_clock();
     let started = tokio::time::Instant::now();
     let start = ExploreStart::Node(page_node("home").key());
-    let no_row = explore(&mut app, &request(start, 60, 5, 1))
-        .await
-        .expect_err("nothing was explored");
+    let no_row = explore(
+        &mut app,
+        &request(start, 60, 5, 1),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect_err("nothing was explored");
     assert_eq!(
         no_row.kind,
         NoRowKind::StartCheck(StatusCode::SERVICE_UNAVAILABLE)
@@ -3850,6 +3937,9 @@ mod guard;
 
 #[path = "explorer_select_tests.rs"]
 mod selection;
+
+#[path = "explorer_stop_tests.rs"]
+mod stop;
 
 #[path = "explorer_wait_tests.rs"]
 mod waits;
