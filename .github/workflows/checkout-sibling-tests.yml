@@ -1,9 +1,10 @@
 name: checkout-sibling tests
 
-# Fixture tests for the `resolve` step of .github/actions/checkout-sibling,
-# the resolver every compile gate uses to pick the sibling tree it builds
-# against. No network: `curl` is stubbed and serves GitHub REST fixtures.
-# Its Rust twin (src-tauri/src/ci_node/sibling.rs) is tested by `cargo test`;
+# Fixture tests for .github/actions/checkout-sibling: its `resolve` step, which
+# picks the sibling tree every compile gate builds against, and its
+# `materialise` step, which fetches that tree. No network: `curl` and the
+# `git fetch` are stubbed.
+# The resolver's Rust twin (src-tauri/src/ci_node/sibling.rs) is tested by `cargo test`;
 # this keeps the bash lane honest against the same reconcile table
 # (runner#2485 follow-up).
 
@@ -13,12 +14,14 @@ on:
     paths:
       - ".github/actions/checkout-sibling/action.yml"
       - "scripts/tests/test_checkout_sibling_resolve.sh"
+      - "scripts/tests/test_checkout_sibling_materialise.sh"
       - ".github/workflows/checkout-sibling-tests.yml"
   pull_request:
     branches: [main]
     paths:
       - ".github/actions/checkout-sibling/action.yml"
       - "scripts/tests/test_checkout_sibling_resolve.sh"
+      - "scripts/tests/test_checkout_sibling_materialise.sh"
       - ".github/workflows/checkout-sibling-tests.yml"
   workflow_dispatch:
 
@@ -64,3 +67,7 @@ jobs:
       - name: Test the checkout-sibling resolver (stubbed curl, no network)
         shell: bash
         run: bash scripts/tests/test_checkout_sibling_resolve.sh
+
+      - name: Test the checkout-sibling fetch (stubbed git fetch, no network)
+        shell: bash
+        run: bash scripts/tests/test_checkout_sibling_materialise.sh
