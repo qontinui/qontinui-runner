@@ -260,21 +260,18 @@ impl LoopingAgentRegistry {
 
     /// Insert `def` under its id iff no row holds that id.
     fn seed_builtin(&self, def: LoopingAgentDef) -> bool {
-        let snapshot = {
-            let mut m = self.lock();
-            if m.contains_key(&def.id) {
-                return false;
-            }
-            m.insert(
-                def.id.clone(),
-                LoopingAgentRecord {
-                    def,
-                    runtime: LoopingAgentRuntime::default(),
-                },
-            );
-            m.clone()
-        };
-        self.persist(&snapshot);
+        let mut m = self.lock();
+        if m.contains_key(&def.id) {
+            return false;
+        }
+        m.insert(
+            def.id.clone(),
+            LoopingAgentRecord {
+                def,
+                runtime: LoopingAgentRuntime::default(),
+            },
+        );
+        self.persist(&m);
         true
     }
 
@@ -296,34 +293,28 @@ impl LoopingAgentRegistry {
     /// deliberately coupled in Phase 1 — one operator-facing switch).
     /// Returns the updated record, or `None` for an unknown id.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Option<LoopingAgentRecord> {
-        let (snapshot, updated) = {
-            let mut m = self.lock();
-            let rec = m.get_mut(id)?;
-            rec.def.enabled = enabled;
-            rec.def.desired_state = if enabled {
-                DesiredState::Running
-            } else {
-                DesiredState::Stopped
-            };
-            let updated = rec.clone();
-            (m.clone(), updated)
+        let mut m = self.lock();
+        let rec = m.get_mut(id)?;
+        rec.def.enabled = enabled;
+        rec.def.desired_state = if enabled {
+            DesiredState::Running
+        } else {
+            DesiredState::Stopped
         };
-        self.persist(&snapshot);
+        let updated = rec.clone();
+        self.persist(&m);
         Some(updated)
     }
 
     /// Mutate an agent's runtime bookkeeping in place (spawn/nudge/relaunch
     /// bookkeeping). No-op for an unknown id.
     pub fn update_runtime(&self, id: &str, f: impl FnOnce(&mut LoopingAgentRuntime)) {
-        let snapshot = {
-            let mut m = self.lock();
-            let Some(rec) = m.get_mut(id) else {
-                return;
-            };
-            f(&mut rec.runtime);
-            m.clone()
+        let mut m = self.lock();
+        let Some(rec) = m.get_mut(id) else {
+            return;
         };
-        self.persist(&snapshot);
+        f(&mut rec.runtime);
+        self.persist(&m);
     }
 
     /// Poison-tolerant lock (house style — a panicked writer must not wedge
@@ -333,9 +324,10 @@ impl LoopingAgentRegistry {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Best-effort atomic flush. A write failure is logged, not propagated.
-    fn persist(&self, snapshot: &HashMap<String, LoopingAgentRecord>) {
-        if let Err(e) = write_map(&self.path, snapshot) {
+    /// Best-effort atomic flush. Called with the lock held, so an older map
+    /// never replaces a newer one. A write failure is logged, not propagated.
+    fn persist(&self, map: &HashMap<String, LoopingAgentRecord>) {
+        if let Err(e) = crate::fs_atomic::replace_json(&self.path, map) {
             warn!(
                 error = %e,
                 path = %self.path.display(),
@@ -385,14 +377,6 @@ fn load_map(path: &Path) -> HashMap<String, LoopingAgentRecord> {
         }
     }
     map
-}
-
-fn write_map(path: &Path, map: &HashMap<String, LoopingAgentRecord>) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(map).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -593,5 +577,43 @@ mod tests {
         assert!(json.contains("\"relaunchEveryCycles\":8"), "{json}");
         let back: LoopingAgentRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back, rec);
+    }
+
+    /// The supervisor loop and the operator's switch both write. The file ends
+    /// up with the last map: no writer uses another's temp file, and no older
+    /// map replaces a newer one.
+    #[test]
+    fn many_writers_at_once_leave_the_last_map_on_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("r.json");
+        let reg = LoopingAgentRegistry::open(&path).unwrap();
+        reg.seed_merge_shepherd("C:/j.jsonl".to_string());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                let reg = &reg;
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        reg.update_runtime(MERGE_SHEPHERD_ID, |rt| rt.cycles_since_relaunch += 1);
+                    }
+                });
+            }
+        });
+        let on_disk = LoopingAgentRegistry::open(&path).unwrap();
+        let record = on_disk.get(MERGE_SHEPHERD_ID).unwrap();
+        assert_eq!(record.runtime.cycles_since_relaunch, 8 * 25);
+    }
+
+    /// What lies at the one temp name every write used to share is in nobody's
+    /// way.
+    #[test]
+    fn a_squatted_temp_name_does_not_stop_a_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("r.json");
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let reg = LoopingAgentRegistry::open(&path).unwrap();
+        reg.seed_merge_shepherd("C:/j.jsonl".to_string());
+        reg.set_enabled(MERGE_SHEPHERD_ID, false).unwrap();
+        let on_disk = LoopingAgentRegistry::open(&path).unwrap();
+        assert!(!on_disk.get(MERGE_SHEPHERD_ID).unwrap().def.enabled);
     }
 }

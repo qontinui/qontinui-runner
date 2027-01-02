@@ -8502,18 +8502,12 @@ fn quarantine_degraded_snapshot(path: &Path, original: Original<'_>, reason: &st
 }
 
 fn write_map(path: &Path, map: &HashMap<String, TerminalSessionRecord>) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(map).map_err(std::io::Error::other)?;
-    // fsync the temp file BEFORE the rename: the rename is what publishes the
-    // snapshot, and publishing a name that points at unflushed bytes is exactly
-    // how a compaction can lose the deltas it is about to truncate.
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-    }
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    // `atomic_write` brings the temp file to the disk BEFORE the rename: the
+    // rename is what publishes the snapshot, and publishing a name that points
+    // at unflushed bytes is exactly how a compaction can lose the deltas it is
+    // about to truncate.
+    crate::fs_atomic::atomic_write(path, &bytes)
 }
 
 /// Write-ahead-log path for a snapshot path: `terminal-sessions.json` →

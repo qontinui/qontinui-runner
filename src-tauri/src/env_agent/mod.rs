@@ -231,26 +231,14 @@ fn write_last_capture_cache(envelope: &ConfigEnvelope, environment_id: &str) {
         "environment_id": environment_id,
         "envelope": envelope,
     });
-    let pretty = match serde_json::to_vec_pretty(&payload) {
-        Ok(b) => b,
-        Err(e) => {
-            debug!("env_agent: cache serialize failed: {e}");
-            return;
-        }
-    };
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             debug!("env_agent: cache mkdir failed: {e}");
             return;
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &pretty) {
+    if let Err(e) = crate::fs_atomic::replace_json(&path, &payload) {
         debug!("env_agent: cache write failed: {e}");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        debug!("env_agent: cache rename failed: {e}");
     }
 }
 

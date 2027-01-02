@@ -570,17 +570,15 @@ pub fn edit_root(
     Ok(())
 }
 
-/// Write the edited file back atomically (tmp + rename), pretty-printed with a
-/// trailing newline — the same shape `ensure_coord_url_at` leaves behind.
+/// Write the edited file back in one step, pretty-printed with a trailing
+/// newline — the same shape `ensure_coord_url_at` leaves behind. Readable by
+/// its owner only, because the connection strings can hold passwords.
 pub fn write_target(target: &ProfileTarget, root: &Value) -> Result<(), String> {
     let mut bytes =
         serde_json::to_vec_pretty(root).map_err(|e| format!("serialize profiles.json: {e}"))?;
     bytes.push(b'\n');
-    let tmp = target.path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &target.path)
-        .map_err(|e| format!("rename {}: {e}", target.path.display()))?;
-    Ok(())
+    crate::fs_atomic::atomic_write_owner_only(&target.path, &bytes)
+        .map_err(|e| format!("write {}: {e}", target.path.display()))
 }
 
 // ============================================================================
@@ -1331,6 +1329,9 @@ mod tests {
             }],
         )
         .unwrap();
+        // Another runner of this machine may be using this temp name.
+        let squatted = path.with_extension("json.tmp");
+        std::fs::create_dir(&squatted).unwrap();
         write_target(&target, &root).unwrap();
 
         let reread: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1338,7 +1339,13 @@ mod tests {
             reread["profiles"]["dev"]["database_url"],
             "postgres://u:p@new:5433/db"
         );
-        // The atomic-write temp file must not be left behind.
-        assert!(!path.with_extension("json.tmp").exists());
+        // The file, the squatted name, and no temp file left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "it can hold passwords");
+        }
     }
 }

@@ -182,23 +182,14 @@ fn read_cache_at(path: &PathBuf) -> Option<CachedFleetRules> {
 /// Write `cached` to `path` atomically (tmp + rename). All IO errors are
 /// debug-logged and swallowed.
 fn write_cache_at(path: &PathBuf, cached: &CachedFleetRules) {
-    let Ok(pretty) = serde_json::to_vec_pretty(cached) else {
-        debug!("auto_response_fleet: cache serialize failed");
-        return;
-    };
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             debug!(error = %e, "auto_response_fleet: cache mkdir failed");
             return;
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &pretty) {
+    if let Err(e) = crate::fs_atomic::replace_json(path, cached) {
         debug!(error = %e, "auto_response_fleet: cache write failed");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        debug!(error = %e, "auto_response_fleet: cache rename failed");
     }
 }
 

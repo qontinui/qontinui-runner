@@ -110,11 +110,7 @@ pub(crate) fn save_to(path: &Path, state: &OrphanState) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(state)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::fs_atomic::replace_json(path, state)
 }
 
 /// Upsert a single process's descendant list and persist.

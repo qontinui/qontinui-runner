@@ -691,14 +691,8 @@ fn prune_default_members(org: &mut SessionOrg) {
 /// Temp file + `sync_all` + rename: the bytes are durable BEFORE the rename
 /// makes them the file, so a crash cannot leave a renamed-but-empty org.
 fn write_atomic(path: &Path, org: &SessionOrg) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(org).map_err(std::io::Error::other)?;
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)
+    crate::fs_atomic::atomic_write(path, &bytes)
 }
 
 /// Trimmed, non-empty, bounded label — or `None`.
@@ -1400,14 +1394,14 @@ mod tests {
     #[test]
     fn session_org_failed_persist_after_reset_reports_where_the_bytes_are() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join(STORE_FILE_NAME);
+        // The name just fits into a directory entry; the longer name of the temp
+        // file beside it does not, which makes the persist fail.
+        let path = dir.path().join(format!("{}.json", "o".repeat(240)));
         std::fs::write(&path, b"not json").unwrap();
         let store = SessionOrgStore::open(&path).unwrap();
         // The bytes reappear in place (e.g. restored by hand) so the reset
         // has a file to move.
         std::fs::write(&path, b"second copy").unwrap();
-        // A directory at the temp path makes the persist fail.
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
 
         let reset_at = T0 + 7;
         let err = store

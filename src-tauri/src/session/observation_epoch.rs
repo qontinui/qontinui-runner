@@ -325,11 +325,7 @@ fn write_atomic(path: &Path, rec: &EpochRecord) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(rec).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    crate::fs_atomic::replace_json(path, rec)
 }
 
 #[cfg(test)]

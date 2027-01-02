@@ -674,6 +674,12 @@ fn line_ts(line: &[u8]) -> Option<i64> {
 /// Appends go on while it runs: `inner`'s lock is held to see how long the file
 /// is and, in [`Rewrite::swap_in`], to replace it — never while the bulk of the
 /// file is read or written.
+///
+/// Two processes can have the same data folder, and two compactions at once
+/// would write into one temp file. So a compaction holds the lock on
+/// [`compact_lock_path`] until after the rename, and answers `WouldBlock`
+/// while another one holds it. The lock ends with its process, so a killed
+/// compaction blocks nobody and the next one overwrites its leftover copy.
 fn compact_file(
     path: &Path,
     inner: &Mutex<Inner>,
@@ -681,6 +687,22 @@ fn compact_file(
     min_keep: usize,
     retention_ms: i64,
 ) -> std::io::Result<Compacted> {
+    let compacting = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(compact_lock_path(path))?;
+    match compacting.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "another runner is compacting it",
+            ));
+        }
+        // A file system without locks: compact as if nobody else did.
+        Err(std::fs::TryLockError::Error(_)) => {}
+    }
     // Appends are written under the lock, so none is half written here.
     let history = {
         let _no_append = lock_for_compaction(inner)?;
@@ -771,6 +793,11 @@ fn lock_for_compaction(inner: &Mutex<Inner>) -> std::io::Result<MutexGuard<'_, I
     inner
         .lock()
         .map_err(|e| std::io::Error::other(format!("lock poisoned: {e}")))
+}
+
+/// The file whose lock a compaction of the history at `path` holds.
+fn compact_lock_path(path: &Path) -> PathBuf {
+    path.with_extension("jsonl.lock")
 }
 
 // ── Display-only reader (previous-sessions listing) ──────────────────────────
@@ -1386,6 +1413,33 @@ mod tests {
 
         let compacted = compact_file(&path, &h.inner, 1_000_000, 2, 0).unwrap();
         assert_eq!((compacted.kept, compacted.dropped), (2, 3));
+    }
+
+    /// A lock is held per open file, so a second handle stands for the second
+    /// process here. Its half-written copy must survive.
+    #[test]
+    fn no_compaction_starts_while_another_process_compacts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        for i in 0..5 {
+            h.record_change_at(1_000 + i, vec![sess(&format!("s{i}"), 0)]);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let copy = path.with_extension("jsonl.tmp");
+        std::fs::write(&copy, "the other's copy").unwrap();
+        let other = File::create(compact_lock_path(&path)).unwrap();
+        other.lock().unwrap();
+
+        let refused = compact_file(&path, &h.inner, 1_000_000, 2, 0).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&copy).unwrap(), b"the other's copy");
+
+        drop(other);
+        let compacted = compact_file(&path, &h.inner, 1_000_000, 2, 0).unwrap();
+        assert_eq!((compacted.kept, compacted.dropped), (2, 3));
+        assert!(!copy.exists());
     }
 
     /// A file over the trigger is compacted by a thread `open` starts, not by
