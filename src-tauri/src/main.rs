@@ -4622,18 +4622,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // primary by rebuild-and-kill, which never runs the clean quit
                 // handler — so the only way a restored window lands at its last
                 // position/size is to snapshot geometry while running. Runs off
-                // the main thread; getters are Result-guarded (a busy/again
-                // window just skips that tick) and `update_geometry` persists
+                // the main thread; the getters are timed (a busy window just
+                // skips that tick) and `update_geometry` persists
                 // only on change, so an idle window writes nothing.
                 let wa_for_geo_poll = window_assignments.clone();
                 let geo_poll_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     loop {
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        commands::terminal_windows::capture_open_geometry(
+                        commands::terminal_windows::capture_open_geometry_bounded(
                             &geo_poll_app,
                             &wa_for_geo_poll,
-                        );
+                        )
+                        .await;
                     }
                 });
                 app.manage(window_assignments);
