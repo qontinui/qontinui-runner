@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-36
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-02T03:54:16Z	open	1						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main
+2027-01-02T04:08:20Z	acquire	1	2026-12-30-combine-the-window-recovery-exit-fix-with-the-renderer-memory-fix					8a3624ab43af74175cc72e8ad9592221c30e7056	session=6efc8aa9-c636-4790-949b-352c140fc214 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d46e-05a9-75f3-b849-d8d98c391563/qontinui-runner
