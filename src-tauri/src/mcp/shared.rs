@@ -259,36 +259,6 @@ pub fn emit_ai_output(
     let _ = crate::commands::logging::append_ai_output_log(entry);
 }
 
-/// Write AI debug log to file
-#[allow(dead_code)]
-pub fn write_ai_debug_log(message: &str) {
-    use std::io::Write;
-
-    // Get the .dev-logs directory
-    let log_dir = if let Ok(exe_path) = std::env::current_exe() {
-        exe_path
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(|p| p.join(".dev-logs"))
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-    } else {
-        std::path::PathBuf::from(".")
-    };
-
-    let log_file = log_dir.join("ai_execution_debug.log");
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_file)
-    {
-        let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let _ = writeln!(file, "[{}] {}", timestamp, message);
-    }
-}
-
 /// Get the current workspace root directory as a String, if available.
 pub fn current_project_path() -> Option<String> {
     get_workspace_paths_internal()
