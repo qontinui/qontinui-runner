@@ -2669,7 +2669,11 @@ mod tests {
         let dark = materialize(dark_dir.path()).unwrap();
         assert_eq!(
             dark.file_name().unwrap().to_string_lossy(),
-            settings_file_name(StopHookRegistration::Omitted, LifecycleHooks::from_env()),
+            settings_file_name(
+                StopHookRegistration::Omitted,
+                LifecycleHooks::from_env(),
+                BashGuard::Omitted
+            ),
             "the DEFAULT posture delivers the no-Stop settings file"
         );
         assert_eq!(stop_commands(&dark), 0);
@@ -2679,7 +2683,11 @@ mod tests {
         let armed = materialize(armed_dir.path()).unwrap();
         assert_eq!(
             armed.file_name().unwrap().to_string_lossy(),
-            settings_file_name(StopHookRegistration::Registered, LifecycleHooks::from_env()),
+            settings_file_name(
+                StopHookRegistration::Registered,
+                LifecycleHooks::from_env(),
+                BashGuard::Omitted
+            ),
             "an armed flag delivers the Stop-registering settings file"
         );
         assert_eq!(stop_commands(&armed), 1);

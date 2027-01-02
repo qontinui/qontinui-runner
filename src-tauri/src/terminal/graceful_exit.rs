@@ -3844,6 +3844,7 @@ mod tests {
                 record: Ok(RegistryRecord {
                     status: "shell".to_string(),
                     session_id: Some("s".to_string()),
+                    status_updated_at_ms: None,
                 }),
                 further: vec![HELPER],
                 helpers: vec![],

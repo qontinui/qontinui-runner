@@ -334,7 +334,7 @@ impl AgentStateSlot {
                 self.grid_idle = Some((since_ms, since));
                 GridIdle::Idle { since }
             }
-            Seen::Busy => GridIdle::Busy,
+            Seen::Busy { .. } => GridIdle::Busy,
             Seen::Unknown => GridIdle::Unknown,
         };
         self.verdict.observe_grid(grid, now);
@@ -801,7 +801,7 @@ pub fn note_shim_beacon(terminal_id: &str, tool: &str, detail: &str) {
 
 fn read_carrier() -> Carrier {
     use crate::session::claude_hook::{
-        session_restore_dir, settings_path, LifecycleHooks, StopHookRegistration,
+        session_restore_dir, settings_path, BashGuard, LifecycleHooks, StopHookRegistration,
     };
     let lifecycle = LifecycleHooks::from_env();
     if lifecycle == LifecycleHooks::Omitted {
@@ -813,7 +813,13 @@ fn read_carrier() -> Carrier {
         StopHookRegistration::Omitted,
     ]
     .into_iter()
-    .any(|reg| settings_path(&dir, reg, lifecycle).is_file());
+    .any(|reg| {
+        // The guard's dial can move after a pane was spawned; both files carry
+        // the same lifecycle hooks.
+        [BashGuard::Registered, BashGuard::Omitted]
+            .into_iter()
+            .any(|guard| settings_path(&dir, reg, lifecycle, guard).is_file())
+    });
     if written {
         Carrier::WithHooks
     } else {
