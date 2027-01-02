@@ -105,7 +105,8 @@ import { RelaunchWithheldNote } from "./RelaunchWithheldNote";
 import { RestoreTerminalOnlyNote } from "./RestoreTerminalOnlyNote";
 import { dismissSessionFailure, useSessionFailures } from "./useSessionFailures";
 import { structuredLaunchCwd } from "./providerLaunchModel";
-import { focusProjectPageStart, ProjectPageStart } from "./ProjectPageStart";
+import { EmptyTerminalPage } from "./EmptyTerminalPage";
+import { focusProjectPageStart } from "./ProjectPageStart";
 import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
@@ -1783,9 +1784,6 @@ function TerminalPageInner({
     },
   });
 
-  // Set on a project's page: new terminals there open in the project's folder.
-  const pageFolder = pages?.find((p) => p.id === pageId)?.defaultWorkingDir;
-
   if (!initialized) {
     return (
       <div className="h-full flex items-center justify-center bg-[#1a1b26]">
@@ -1970,22 +1968,13 @@ function TerminalPageInner({
                   onUserInputLine={midSessionProbe.feed}
                   tenantSwitcherShown={tenantSwitcherShown}
                 />
-              ) : pageFolder ? (
-                <ProjectPageStart
-                  folder={pageFolder}
+              ) : (
+                <EmptyTerminalPage
+                  pages={pages}
+                  pageId={pageId}
                   onOpenTerminal={() => handleQuickLaunch(1)}
                   onStartClaude={() => handleLaunchProvider(CLAUDE_PROVIDER)}
                 />
-              ) : (
-                <div className="h-full flex flex-col items-center justify-center text-[#565f89] gap-2">
-                  <span className="text-sm">
-                    No terminals open. Press{" "}
-                    <kbd className="px-1.5 py-0.5 rounded bg-[#2a2d3d] text-[#a9b1d6] text-xs font-mono">
-                      Ctrl+Shift+T
-                    </kbd>{" "}
-                    or click + to create one.
-                  </span>
-                </div>
               )}
 
               {/* Keep ZoneMinimap a DIRECT child of this positioned container:

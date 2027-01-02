@@ -56,6 +56,7 @@ function mount(): { hook: () => Hook } {
       activePageId: h.activePageId,
       onSelectPage: h.setActivePageId,
       onAddPage: h.addPage,
+      projectMenu: null,
       onRemovePage: (id: string) => void h.removePage(id),
       onRenamePage: h.renamePage,
     });

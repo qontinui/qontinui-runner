@@ -21,7 +21,7 @@ interface TerminalPageTabBarProps {
    */
   onAddPage: () => void;
   /** The saved-project list, shown beside "+". */
-  projectMenu?: ReactNode;
+  projectMenu: ReactNode;
   onRemovePage: (id: string) => void;
   /**
    * Rename a page. Returning `false` means the name was refused (another page

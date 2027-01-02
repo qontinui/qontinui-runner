@@ -19,14 +19,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
-vi.mock("@tauri-apps/api/window", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule);
+vi.mock(
+  "@tauri-apps/api/window",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule,
+);
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 // The roster-saved broadcast (`terminalPagesSync`) is recorded but not delivered
 // here (`bus.deliverEmits = false`); the cross-window resync has its own tests
 // (`useTerminalPages.resync.test.tsx`).
-vi.mock("@tauri-apps/api/event", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule);
+vi.mock(
+  "@tauri-apps/api/event",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule,
+);
 
 import { bus, fireLast, resetBus, windowLabel } from "@/lib/__test-helpers__/tauri-window-bus";
 import {
@@ -236,6 +240,7 @@ describe("the auto-prune over the 2026-11-05 roster", () => {
         activePageId={hook().activePageId}
         onSelectPage={() => {}}
         onAddPage={() => {}}
+        projectMenu={null}
         onRemovePage={() => {}}
         onRenamePage={() => {}}
         pruneNotice={hook().pruneNotice}

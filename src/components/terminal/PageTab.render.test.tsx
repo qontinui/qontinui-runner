@@ -45,6 +45,7 @@ let root: Root;
 const handlers = {
   onSelectPage: vi.fn(),
   onAddPage: vi.fn(),
+  projectMenu: null,
   onRemovePage: vi.fn(),
   onRenamePage: vi.fn(),
   onReorderPage: vi.fn(),
@@ -52,7 +53,7 @@ const handlers = {
 };
 
 beforeEach(() => {
-  for (const h of Object.values(handlers)) h.mockClear();
+  for (const h of Object.values(handlers)) h?.mockClear();
   bridge.attached.clear();
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   container = document.createElement("div");

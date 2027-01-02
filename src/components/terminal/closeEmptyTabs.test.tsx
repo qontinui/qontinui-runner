@@ -85,6 +85,7 @@ describe("TerminalPageTabBar close-empty button", () => {
         activePageId={pages[0].id}
         onSelectPage={() => {}}
         onAddPage={() => {}}
+        projectMenu={null}
         onRemovePage={() => {}}
         onRenamePage={() => {}}
         onCloseEmptyPages={withHandler ? async () => 0 : undefined}

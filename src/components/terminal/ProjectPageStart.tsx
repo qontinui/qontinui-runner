@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { Bot, TerminalSquare } from "lucide-react";
 
+import { describeThrown } from "@/lib/utils";
+
 interface ProjectPageStartProps {
   /** The folder both buttons start in: the page's own default. */
   folder: string;
-  onOpenTerminal: () => Promise<unknown>;
-  onStartClaude: () => Promise<unknown>;
+  /** Both resolve to the ids of the terminals that were started. */
+  onOpenTerminal: () => Promise<readonly string[]>;
+  onStartClaude: () => Promise<readonly string[]>;
 }
 
 const BUTTON_CLASS =
@@ -23,12 +26,23 @@ export function focusProjectPageStart(page: HTMLElement | null): void {
 /** What a project's terminal page shows while it holds no terminal. */
 export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: ProjectPageStartProps) {
   const [starting, setStarting] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
 
   // The page replaces this as soon as a terminal is there; until then a second
   // click would start a second one.
-  const start = (run: () => Promise<unknown>) => {
+  const start = async (run: () => Promise<readonly string[]>) => {
     setStarting(true);
-    void run().finally(() => setStarting(false));
+    setFailure(null);
+    try {
+      const started = await run();
+      if (started.length === 0) {
+        setFailure("Nothing was started. Check that the folder still exists.");
+      }
+    } catch (err) {
+      setFailure(`Nothing was started: ${describeThrown(err, "unknown error")}`);
+    } finally {
+      setStarting(false);
+    }
   };
 
   return (
@@ -44,7 +58,7 @@ export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: Proj
           type="button"
           data-ui-bridge-id={OPEN_TERMINAL_ID}
           disabled={starting}
-          onClick={() => start(onOpenTerminal)}
+          onClick={() => void start(onOpenTerminal)}
           className={BUTTON_CLASS}
         >
           <TerminalSquare className="w-4 h-4" aria-hidden="true" />
@@ -54,13 +68,18 @@ export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: Proj
           type="button"
           data-ui-bridge-id="terminal.project-start-claude"
           disabled={starting}
-          onClick={() => start(onStartClaude)}
+          onClick={() => void start(onStartClaude)}
           className={BUTTON_CLASS}
         >
           <Bot className="w-4 h-4" aria-hidden="true" />
           Start Claude here
         </button>
       </div>
+      {failure && (
+        <p role="alert" className="max-w-full text-sm text-[#f7768e] text-center break-words">
+          {failure}
+        </p>
+      )}
     </div>
   );
 }

@@ -34,12 +34,15 @@ const pages: TerminalPageConfig[] = Array.from({ length: 21 }, (_, i) => ({
   createdAt: 0,
 }));
 
+const MENU = <span id="project-menu" />;
+
 const markup = renderToStaticMarkup(
   <TerminalPageTabBar
     pages={pages}
     activePageId="p20"
     onSelectPage={() => {}}
     onAddPage={() => {}}
+    projectMenu={MENU}
     onRemovePage={() => {}}
     onRenamePage={() => {}}
     onReorganize={() => {}}
@@ -64,6 +67,15 @@ describe("TerminalPageTabBar overflow layout", () => {
 
   it("pins the controls in a non-shrinking group", () => {
     expect(openingTag("terminal-page-tab-controls")).toContain("shrink-0");
+  });
+
+  it("shows the project menu right after the add button", () => {
+    const addAt = markup.indexOf('aria-label="Add terminal page"');
+    expect(addAt).toBeGreaterThan(0);
+    expect(markup.slice(addAt)).toMatch(/^[^]*?<\/button><span id="project-menu">/);
+    expect(markup.slice(addAt).indexOf("<button")).toBeGreaterThan(
+      markup.slice(addAt).indexOf("project-menu"),
+    );
   });
 
   it("renders every tab before the controls and every control after them", () => {
@@ -114,6 +126,7 @@ function renderStrip(
       activePageId={list[0]?.id ?? ""}
       onSelectPage={() => {}}
       onAddPage={() => {}}
+      projectMenu={MENU}
       onRemovePage={() => {}}
       onRenamePage={() => {}}
       onReorderPage={() => {}}
