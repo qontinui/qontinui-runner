@@ -1,6 +1,6 @@
 """``navigate_to_state`` searches the monitor the request names, or all of them.
 
-The command runs through the executor's own handlers; only the library's
+The command enters where the runner's does, in ``handle_command``; only the library's
 ``open_states`` is replaced.
 """
 
@@ -43,7 +43,9 @@ def _executor():
     ids=["absent-searches-all", "monitor-1", "monitor-0"],
 )
 def test_navigation_searches_the_requested_monitor(searched, extra, monitor_index):
-    result = _executor()._cmd_navigate_to_state({"target_state_id": "Login", **extra})
+    result = _executor().handle_command(
+        {"command": "navigate_to_state", "params": {"target_state_id": "Login", **extra}}
+    )
 
     assert result["success"] is True
     assert searched == [(["Login"], monitor_index)]
