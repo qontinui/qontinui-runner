@@ -12426,6 +12426,8 @@ pub(crate) mod tests {
         pub(crate) calls: Mutex<Vec<&'static str>>,
         /// Where the exit event said that the output ended.
         pub(crate) ended_at: Mutex<Option<u64>>,
+        /// The screen that the failure report was given.
+        screen: Mutex<String>,
     }
 
     impl WaiterEffects for RecordingWaiterEffects {
@@ -12433,8 +12435,9 @@ pub(crate) mod tests {
             &self,
             _terminal_id: &str,
             _runner_initiated: bool,
-            _exit: &crate::session::failure_recovery::PtyExit<'_>,
+            exit: &crate::session::failure_recovery::PtyExit<'_>,
         ) {
+            *self.screen.lock().unwrap() = exit.screen.to_string();
             self.calls.lock().unwrap().push("failure_report");
         }
         fn emit_exit(&self, _terminal_id: &str, _code: Option<i32>, end_offset: u64) {
@@ -12845,8 +12848,14 @@ pub(crate) mod tests {
             session.is_alive.store(true, Ordering::SeqCst);
             session.print_for_test(b"first ");
             let (unread, all_read) = std::sync::mpsc::channel();
+            let claude = crate::session::failure_recovery::PaneCli {
+                provider: "claude".to_string(),
+                resumed: true,
+                ran_before: Duration::ZERO,
+            };
             let waiter = Waiter {
                 all_read,
+                pane_cli: crate::session::failure_recovery::pane_cli_cell(Some(claude)),
                 ..session.waiter()
             };
             let effects = RecordingWaiterEffects::default();
@@ -12863,6 +12872,8 @@ pub(crate) mod tests {
             });
             assert_eq!(told, WaiterVerdict::Exited);
             assert_eq!(*effects.ended_at.lock().unwrap(), Some(10));
+            let screen = effects.screen.lock().unwrap();
+            assert!(screen.contains("first last"), "{screen:?}");
         }
     }
 
