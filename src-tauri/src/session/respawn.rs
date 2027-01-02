@@ -2642,14 +2642,19 @@ mod tests {
     }
 
     /// #3053: `materialize` waits out a runner-owned CLI install before its
-    /// step-0 drain check and every step after it. A respawn with no Claude
-    /// session id would otherwise be refused at step 1 at once (or deferred at
-    /// step 0 by a drain); with the global in-progress flag held it is still
-    /// pending, and once the install "ends" it returns that refusal. Deleting
-    /// the `await_cli_update_quiescent().await` line at the top of
+    /// step-0 drain check and every step after it. Without the wait this
+    /// respawn returns at once: deferred at step 0, because the drain gate
+    /// boots closed in a test process, or refused at step 1 for its missing
+    /// Claude session id if the gate is open. With the global in-progress flag
+    /// held it is still pending, and it returns once the install "ends".
+    /// Deleting the `await_cli_update_quiescent().await` line at the top of
     /// [`materialize`] makes the first assertion fail.
     #[tokio::test]
     async fn materialize_waits_out_a_running_cli_install_before_step_zero() {
+        // Keeps the process-global drain gate closed for the whole run. Were
+        // another test to open it, a loaded machine could answer
+        // `DeferredByMachineLoad`, which the last assertion does not accept.
+        let _drain_lock = crate::coord_drain_state::GLOBAL_TEST_LOCK.lock().await;
         let fx = crate::commands::terminal::coord_wiring::test_support::registry();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(
