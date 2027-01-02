@@ -931,7 +931,7 @@ impl PgDb {
         id: &str,
         model_id: &str,
         profile_json: &str,
-        trial_count: i64,
+        trial_count: i32,
         last_updated: &str,
     ) -> Result<(), String> {
         let conn = self.pool.get().await.map_err(|e| format!("PG pool: {e}"))?;

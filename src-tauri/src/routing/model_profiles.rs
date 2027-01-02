@@ -219,7 +219,7 @@ pub async fn save_model_profile(pg: &PgDb, profile: &ModelProfile) -> Result<(),
     let id = format!("mp-{}", uuid::Uuid::new_v4());
     let profile_json = serde_json::to_string(profile)
         .map_err(|e| format!("Failed to serialize profile: {}", e))?;
-    let trial_count = profile.trial_count as i64;
+    let trial_count = i32::try_from(profile.trial_count).unwrap_or(i32::MAX);
 
     pg.save_model_profile(
         &id,
@@ -254,7 +254,9 @@ pub async fn refresh_all_profiles(pg: &PgDb, days: i64) -> Result<Vec<ModelProfi
 
 #[cfg(test)]
 mod tests {
-    use super::{cost_efficiency, recommend, ModelProfile};
+    use super::{
+        cost_efficiency, list_model_profiles, recommend, save_model_profile, ModelProfile,
+    };
 
     fn profile(model_id: &str, avg_cost: Option<f64>) -> ModelProfile {
         ModelProfile {
@@ -271,6 +273,22 @@ mod tests {
             avg_cache_savings_usd: 0.0,
             performance_by_task_type: Vec::new(),
         }
+    }
+
+    /// The column is a 4-byte integer; binding an i64 to it failed every save.
+    #[tokio::test]
+    async fn a_saved_profile_is_listed_with_its_latest_figures() {
+        let pg = crate::database::pg::PgDb::new_for_test().await;
+        save_model_profile(&pg, &profile("m", None))
+            .await
+            .expect("first save");
+        save_model_profile(&pg, &profile("m", Some(0.0042)))
+            .await
+            .expect("second save");
+
+        let saved = list_model_profiles(&pg).await.expect("list");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].avg_cost_per_run_usd, Some(0.0042));
     }
 
     fn ids(budget: Option<f64>) -> Vec<String> {
