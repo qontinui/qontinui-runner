@@ -2571,13 +2571,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let own =
                         instance::scope_path(&qontinui_runner_lib::ambient::runner_dir_or_cwd());
-                    let hour = std::time::Duration::from_secs(3600);
-                    for dir in [shared, own] {
-                        let swept = qontinui_runner_lib::fs_atomic::sweep_temp_files(&dir, hour);
-                        if swept > 0 {
-                            info!("removed {swept} old temp file(s) from {}", dir.display());
-                        }
-                    }
+                    qontinui_runner_lib::fs_atomic::sweep_at_start(&[shared, own]);
                 });
                 // Scheduled-maintenance executor (Phase 1, plan
                 // 2026-06-08-coord-scheduled-maintenance-subsystem) — a

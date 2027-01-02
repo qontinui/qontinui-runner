@@ -197,6 +197,17 @@ pub fn sweep_temp_files(dir: &Path, min_age: Duration) -> usize {
     swept
 }
 
+/// What the runner does in its folders when it starts: remove the temp files
+/// that are over an hour old. Nothing is written for that long.
+pub fn sweep_at_start(dirs: &[PathBuf]) {
+    for dir in dirs {
+        let swept = sweep_temp_files(dir, Duration::from_secs(3600));
+        if swept > 0 {
+            tracing::info!("removed {swept} old temp file(s) from {}", dir.display());
+        }
+    }
+}
+
 /// [`sweep_temp_files`] for the temp files in `dir`, of one file only when
 /// `file` names it.
 fn sweep_temps_of(dir: &Path, file: Option<&str>, min_age: Duration) -> usize {
@@ -679,6 +690,23 @@ mod tests {
         assert!(gone.iter().all(|path| !path.exists()));
         assert!(stay.iter().all(|path| path.exists()));
         assert_eq!(sweep_temp_files(&dir.path().join("absent"), HOUR), 0);
+    }
+
+    #[test]
+    fn the_start_sweeps_each_folder_of_its_old_temp_files() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let put = |dir: &tempfile::TempDir, minutes: u64| {
+            let path = unique_temp(&dir.path().join("profiles.json"), "tmp").unwrap();
+            let age = Duration::from_secs(60 * minutes);
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+            path
+        };
+        let old = dirs.each_ref().map(|dir| put(dir, 61));
+        let young = dirs.each_ref().map(|dir| put(dir, 50));
+        sweep_at_start(&dirs.each_ref().map(|dir| dir.path().to_path_buf()));
+        assert!(old.iter().all(|path| !path.exists()));
+        assert!(young.iter().all(|path| path.exists()));
     }
 
     /// A write through a link puts its temp file beside the file it names.
