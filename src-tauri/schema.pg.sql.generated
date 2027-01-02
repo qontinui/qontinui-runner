@@ -865,6 +865,104 @@ CREATE FUNCTION coord.policy_outcome_counts_apply() RETURNS trigger
 COMMENT ON FUNCTION coord.policy_outcome_counts_apply() IS 'Statement trigger body maintaining coord.policy_outcome_counts from the transition tables of coord.policy_rule_resolutions: +1 per labeled NEW row, -1 per labeled OLD row, per full rollup key, zero-sum groups dropped, and a row whose n reaches zero is deleted. Takes pg_advisory_xact_lock_shared(774177001, hashtext(coalesce(decision_domain, empty) || pipe || coalesce(surface, empty))) per key before upserting: the coord seeding fence, which the seeder takes exclusive. On TRUNCATE empties the rollup and the seeded set and clears seed_state. Any error here aborts the writing statement.';
 
 
+--
+-- Name: tenant_offboarding_counts(uuid); Type: FUNCTION; Schema: coord; Owner: -
+--
+
+CREATE FUNCTION coord.tenant_offboarding_counts(p_tenant_id uuid) RETURNS TABLE(table_name text, row_count bigint)
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'coord'
+    AS $$
+    SELECT 'memories'::text, count(*) FROM coord.memories
+     WHERE tenant_id = p_tenant_id
+    UNION ALL
+    SELECT 'agent_questions'::text, count(*) FROM coord.agent_questions
+     WHERE tenant_id = p_tenant_id
+    UNION ALL
+    SELECT 'agent_worktrees'::text, count(*) FROM coord.agent_worktrees
+     WHERE tenant_id = p_tenant_id
+    UNION ALL
+    SELECT 'agent_logs'::text, count(*) FROM coord.agent_logs
+     WHERE tenant_id = p_tenant_id
+$$;
+
+
+--
+-- Name: FUNCTION tenant_offboarding_counts(p_tenant_id uuid); Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON FUNCTION coord.tenant_offboarding_counts(p_tenant_id uuid) IS 'Offboarding step 1: the tenant''s rows in each table whose tenant key RESTRICTs a tenant delete (coord_tenant_fk_02). Read-only; export what it names before purging if the history is to be kept.';
+
+
+--
+-- Name: tenant_offboarding_purge(uuid, text, integer); Type: PROCEDURE; Schema: coord; Owner: -
+--
+
+CREATE PROCEDURE coord.tenant_offboarding_purge(IN p_tenant_id uuid, IN p_confirm_slug text, IN p_batch_size integer DEFAULT 5000)
+    LANGUAGE plpgsql
+    AS $_$
+DECLARE
+    v_slug text;
+    v_table text;
+    v_ctids tid[];
+    v_deleted bigint;
+    v_total bigint;
+BEGIN
+    IF p_batch_size IS NULL OR p_batch_size < 1 THEN
+        RAISE EXCEPTION 'tenant_offboarding_purge: batch size must be >= 1, got %',
+            p_batch_size;
+    END IF;
+    SELECT slug INTO v_slug FROM coord.tenants WHERE tenant_id = p_tenant_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'tenant_offboarding_purge: no tenant %', p_tenant_id;
+    END IF;
+    IF p_confirm_slug IS DISTINCT FROM v_slug THEN
+        RAISE EXCEPTION
+            'tenant_offboarding_purge: confirm slug % does not match tenant % (slug %)',
+            p_confirm_slug, p_tenant_id, v_slug;
+    END IF;
+
+    FOREACH v_table IN ARRAY
+        ARRAY['memories', 'agent_questions', 'agent_worktrees', 'agent_logs']
+    LOOP
+        v_total := 0;
+        LOOP
+            -- Exit on what the SELECT found, not on what the DELETE removed:
+            -- a batch whose rows were all concurrently updated deletes
+            -- nothing while rows remain. The ctids are only a hint: each
+            -- statement takes its own snapshot, so a slot freed and reused
+            -- between them could name another tenant's row. The tenant_id
+            -- recheck in the DELETE makes that harmless.
+            EXECUTE format(
+                'SELECT ARRAY(SELECT ctid FROM coord.%I '
+                'WHERE tenant_id = $1 LIMIT $2)',
+                v_table)
+              INTO v_ctids
+              USING p_tenant_id, p_batch_size;
+            EXIT WHEN cardinality(v_ctids) = 0;
+            EXECUTE format(
+                'DELETE FROM coord.%I WHERE ctid = ANY ($1) AND tenant_id = $2',
+                v_table)
+              USING v_ctids, p_tenant_id;
+            GET DIAGNOSTICS v_deleted = ROW_COUNT;
+            v_total := v_total + v_deleted;
+            COMMIT;
+        END LOOP;
+        COMMIT;
+        RAISE NOTICE 'tenant_offboarding_purge: deleted % row(s) from coord.% for tenant %',
+            v_total, v_table, p_tenant_id;
+    END LOOP;
+END
+$_$;
+
+
+--
+-- Name: PROCEDURE tenant_offboarding_purge(IN p_tenant_id uuid, IN p_confirm_slug text, IN p_batch_size integer); Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON PROCEDURE coord.tenant_offboarding_purge(IN p_tenant_id uuid, IN p_confirm_slug text, IN p_batch_size integer) IS 'Offboarding step 2: deletes the tenant''s rows from memories, agent_questions, agent_worktrees and agent_logs in committed batches. CALL outside a transaction block. Refuses unless the slug matches. Does not delete the tenant row. Until vacuum, each batch re-walks the dead tuples of earlier ones: for a tenant owning most of agent_logs, use a large batch and VACUUM between runs (coord_tenant_fk_02).';
+
+
 SET default_tablespace = '';
 
 SET default_table_access_method = heap;
@@ -2284,13 +2382,24 @@ CREATE TABLE coord.agent_questions (
     policy_void_proposal_id uuid,
     multi_pick boolean DEFAULT false NOT NULL,
     response_picks jsonb,
+    default_until_answered text,
+    answered_by_class text,
+    client_settled_at timestamp with time zone,
+    client_settlement text,
+    superseded_response text,
+    superseded_responded_by text,
+    outcome_note text,
+    outcome_at timestamp with time zone,
     CONSTRAINT ck_agent_questions_multi_pick_options CHECK (((NOT multi_pick) OR (jsonb_typeof(options) = 'array'::text))),
     CONSTRAINT ck_agent_questions_response_picks CHECK (
 CASE
     WHEN multi_pick THEN (((response IS NULL) = (response_picks IS NULL)) AND ((response_picks IS NULL) OR (jsonb_typeof(response_picks) = 'array'::text)))
     ELSE (response_picks IS NULL)
 END),
-    CONSTRAINT coord_agent_questions_audience_check CHECK ((audience = ANY (ARRAY['operator'::text, 'agent'::text]))),
+    CONSTRAINT coord_agent_questions_answered_by_class_check CHECK (((answered_by_class IS NULL) OR (answered_by_class = ANY (ARRAY['team'::text, 'client'::text])))),
+    CONSTRAINT coord_agent_questions_audience_check CHECK ((audience = ANY (ARRAY['operator'::text, 'agent'::text, 'client'::text]))),
+    CONSTRAINT coord_agent_questions_client_only_check CHECK (((audience = 'client'::text) OR ((default_until_answered IS NULL) AND (answered_by_class IS NULL) AND (client_settled_at IS NULL) AND (client_settlement IS NULL) AND (superseded_response IS NULL) AND (superseded_responded_by IS NULL) AND (outcome_note IS NULL) AND (outcome_at IS NULL)))),
+    CONSTRAINT coord_agent_questions_client_settlement_check CHECK (((client_settlement IS NULL) OR (client_settlement = ANY (ARRAY['confirmed'::text, 'changed'::text])))),
     CONSTRAINT coord_agent_questions_effect_kind_check CHECK ((effect_kind = ANY (ARRAY['none'::text, 'clause'::text, 'proposal'::text, 'gate'::text])))
 );
 
@@ -2844,24 +2953,6 @@ CREATE TABLE coord.attach_grants (
     expires_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     consumed_at timestamp with time zone
-);
-
-
---
--- Name: attempt_audits; Type: TABLE; Schema: coord; Owner: -
---
-
-CREATE TABLE coord.attempt_audits (
-    unit_id uuid NOT NULL,
-    attempt_id uuid DEFAULT '00000000-0000-0000-0000-000000000000'::uuid NOT NULL,
-    gate text NOT NULL,
-    reason text,
-    all_passed boolean,
-    results jsonb DEFAULT '[]'::jsonb NOT NULL,
-    preflight jsonb DEFAULT '{}'::jsonb NOT NULL,
-    preview jsonb DEFAULT '{}'::jsonb NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    tenant_id uuid
 );
 
 
@@ -4728,6 +4819,136 @@ CREATE TABLE coord.claude_account_usage (
 
 
 --
+-- Name: client_invitations; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.client_invitations (
+    invitation_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    email_normalized text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    revoked_at timestamp with time zone,
+    accepted_at timestamp with time zone,
+    accepted_operator_id uuid,
+    CONSTRAINT client_invitations_accepted_operator_check CHECK (((accepted_at IS NULL) OR (accepted_operator_id IS NOT NULL))),
+    CONSTRAINT client_invitations_email_normalized_check CHECK (((email_normalized = lower(btrim(email_normalized))) AND (email_normalized <> ''::text))),
+    CONSTRAINT client_invitations_one_ending_check CHECK (((accepted_at IS NULL) OR (revoked_at IS NULL)))
+);
+
+
+--
+-- Name: client_request_replies; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.client_request_replies (
+    reply_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    request_id uuid NOT NULL,
+    body text NOT NULL,
+    author_class text NOT NULL,
+    author_operator_id uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT client_request_replies_author_class_check CHECK ((author_class = ANY (ARRAY['client'::text, 'team'::text, 'agent'::text]))),
+    CONSTRAINT client_request_replies_body_check CHECK (((char_length(body) >= 1) AND (char_length(body) <= 4000)))
+);
+
+
+--
+-- Name: client_request_submissions; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.client_request_submissions (
+    submission_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    author_class text NOT NULL,
+    author_operator_id uuid,
+    idempotency_key text NOT NULL,
+    payload_sha256 text NOT NULL,
+    screen_key text NOT NULL,
+    screen_title text NOT NULL,
+    screen_path text NOT NULL,
+    capture_id uuid NOT NULL,
+    viewport text NOT NULL,
+    width integer NOT NULL,
+    height integer NOT NULL,
+    commit_sha text,
+    frame_path text NOT NULL,
+    snapshot_path text,
+    item_count integer NOT NULL,
+    autonomy text,
+    dispatch_state text DEFAULT 'pending'::text NOT NULL,
+    dispatch_reason text,
+    work_unit_slug text,
+    dispatched_at timestamp with time zone,
+    settled_at timestamp with time zone,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT client_request_submissions_author_class_check CHECK ((author_class = ANY (ARRAY['client'::text, 'team'::text]))),
+    CONSTRAINT client_request_submissions_autonomy_check CHECK (((autonomy IS NULL) OR (autonomy = ANY (ARRAY['acknowledge'::text, 'plan'::text, 'implement'::text])))),
+    CONSTRAINT client_request_submissions_commit_sha_check CHECK (((commit_sha IS NULL) OR (commit_sha ~ '^[0-9a-f]{7,40}$'::text))),
+    CONSTRAINT client_request_submissions_dispatch_reason_check CHECK (((dispatch_reason IS NULL) OR (char_length(dispatch_reason) <= 500))),
+    CONSTRAINT client_request_submissions_dispatch_state_check CHECK ((dispatch_state = ANY (ARRAY['pending'::text, 'queued'::text, 'dispatched'::text, 'held_autonomy'::text, 'held_rate'::text, 'held_cap'::text, 'held_no_device'::text, 'failed'::text]))),
+    CONSTRAINT client_request_submissions_frame_path_check CHECK ((char_length(frame_path) <= 300)),
+    CONSTRAINT client_request_submissions_idempotency_key_check CHECK (((char_length(idempotency_key) >= 1) AND (char_length(idempotency_key) <= 100))),
+    CONSTRAINT client_request_submissions_item_count_check CHECK (((item_count >= 1) AND (item_count <= 10))),
+    CONSTRAINT client_request_submissions_payload_sha256_check CHECK ((payload_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT client_request_submissions_screen_key_check CHECK ((char_length(screen_key) <= 80)),
+    CONSTRAINT client_request_submissions_screen_path_check CHECK ((char_length(screen_path) <= 300)),
+    CONSTRAINT client_request_submissions_screen_title_check CHECK ((char_length(screen_title) <= 80)),
+    CONSTRAINT client_request_submissions_size_check CHECK ((((width >= 1) AND (width <= 10000)) AND ((height >= 1) AND (height <= 10000)))),
+    CONSTRAINT client_request_submissions_snapshot_path_check CHECK (((snapshot_path IS NULL) OR (char_length(snapshot_path) <= 300))),
+    CONSTRAINT client_request_submissions_viewport_check CHECK ((viewport = ANY (ARRAY['desktop'::text, 'phone'::text]))),
+    CONSTRAINT client_request_submissions_work_unit_slug_check CHECK (((work_unit_slug IS NULL) OR (char_length(work_unit_slug) <= 200)))
+);
+
+
+--
+-- Name: client_requests; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.client_requests (
+    request_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    kind text NOT NULL,
+    submission_id uuid,
+    screen_key text,
+    capture_id uuid,
+    target jsonb,
+    body text,
+    status text DEFAULT 'open'::text NOT NULL,
+    status_note text,
+    work_ref text,
+    resolved_capture_id uuid,
+    version integer DEFAULT 1 NOT NULL,
+    author_class text NOT NULL,
+    author_operator_id uuid,
+    file_id uuid,
+    intent_kind text,
+    intent_name text,
+    intent_from_version integer,
+    intent_to_version integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT client_requests_author_class_check CHECK ((author_class = ANY (ARRAY['client'::text, 'team'::text, 'agent'::text]))),
+    CONSTRAINT client_requests_body_length_check CHECK (((body IS NULL) OR (char_length(body) <= 4000))),
+    CONSTRAINT client_requests_body_required_check CHECK (((kind <> ALL (ARRAY['change'::text, 'addition'::text, 'information'::text])) OR ((body IS NOT NULL) AND (body <> ''::text)))),
+    CONSTRAINT client_requests_capture_screen_check CHECK (((capture_id IS NULL) OR (screen_key IS NOT NULL))),
+    CONSTRAINT client_requests_declined_note_check CHECK (((status <> 'declined'::text) OR ((status_note IS NOT NULL) AND (btrim(status_note) <> ''::text)))),
+    CONSTRAINT client_requests_file_check CHECK (((kind = 'file_provided'::text) = (file_id IS NOT NULL))),
+    CONSTRAINT client_requests_intent_check CHECK ((((kind = 'intent_edit'::text) = (intent_kind IS NOT NULL)) AND ((kind = 'intent_edit'::text) = (intent_name IS NOT NULL)) AND ((kind = 'intent_edit'::text) = (intent_to_version IS NOT NULL)) AND ((kind = 'intent_edit'::text) OR (intent_from_version IS NULL)))),
+    CONSTRAINT client_requests_kind_check CHECK ((kind = ANY (ARRAY['change'::text, 'addition'::text, 'information'::text, 'file_provided'::text, 'intent_edit'::text]))),
+    CONSTRAINT client_requests_screen_key_check CHECK (((screen_key IS NULL) OR (char_length(screen_key) <= 80))),
+    CONSTRAINT client_requests_status_check CHECK ((status = ANY (ARRAY['open'::text, 'acknowledged'::text, 'planned'::text, 'in_progress'::text, 'done'::text, 'declined'::text]))),
+    CONSTRAINT client_requests_status_note_check CHECK (((status_note IS NULL) OR (char_length(status_note) <= 2000))),
+    CONSTRAINT client_requests_submission_check CHECK (((submission_id IS NULL) OR ((capture_id IS NOT NULL) AND (target IS NOT NULL) AND (kind = ANY (ARRAY['change'::text, 'addition'::text, 'information'::text]))))),
+    CONSTRAINT client_requests_target_capture_check CHECK (((target IS NULL) OR (capture_id IS NOT NULL))),
+    CONSTRAINT client_requests_target_shape_check CHECK (((target IS NULL) OR (((jsonb_typeof(target) = 'object'::text) AND ((target ->> 'type'::text) = ANY (ARRAY['element'::text, 'point'::text, 'area'::text]))) IS TRUE))),
+    CONSTRAINT client_requests_work_ref_check CHECK (((work_ref IS NULL) OR (char_length(work_ref) <= 200)))
+);
+
+
+--
 -- Name: client_telemetry_observations; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -5980,7 +6201,7 @@ CREATE TABLE coord.dev_action_snapshots (
     tenant_id uuid,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT dev_action_snapshots_category_chk CHECK ((category = ANY (ARRAY['confirmed'::text, 'surprise'::text, 'failure'::text, 'contradiction'::text, 'partial'::text]))),
-    CONSTRAINT dev_action_snapshots_kind_chk CHECK ((kind = ANY (ARRAY['restart'::text, 'spawn'::text, 'build'::text, 'deploy'::text, 'migrate'::text])))
+    CONSTRAINT dev_action_snapshots_kind_chk CHECK ((kind = ANY (ARRAY['restart'::text, 'spawn'::text, 'build'::text, 'deploy'::text, 'migrate'::text, 'restart_lkg'::text])))
 );
 
 
@@ -11391,6 +11612,53 @@ CREATE TABLE coord.page_spec_paths (
 
 
 --
+-- Name: parity_reports; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.parity_reports (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    run_id bigint NOT NULL,
+    run_event text,
+    ref text,
+    platform text NOT NULL,
+    dev_sha text,
+    published_sha text,
+    published_tag text,
+    skew_commits integer,
+    report_version integer,
+    generated_at timestamp with time zone,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    report jsonb NOT NULL,
+    routes jsonb,
+    CONSTRAINT ck_parity_reports_dev_sha CHECK ((dev_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_parity_reports_platform CHECK ((platform ~ '\S'::text)),
+    CONSTRAINT ck_parity_reports_published_sha CHECK ((published_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT ck_parity_reports_published_tag CHECK (((published_tag ~ '\S'::text) AND (published_tag !~ '^unknown\('::text))),
+    CONSTRAINT ck_parity_reports_repo CHECK ((repo ~ '\S'::text)),
+    CONSTRAINT ck_parity_reports_report CHECK ((jsonb_typeof(report) = 'object'::text)),
+    CONSTRAINT ck_parity_reports_routes CHECK ((jsonb_typeof(routes) = 'object'::text)),
+    CONSTRAINT ck_parity_reports_run_id CHECK ((run_id > 0)),
+    CONSTRAINT ck_parity_reports_skew_commits CHECK ((skew_commits >= 0))
+);
+
+
+--
+-- Name: TABLE parity_reports; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.parity_reports IS 'One published-parity report per repository, workflow run and platform (plan 2026-12-27-coord-cannot-say-how-many-parity-defects-a-release-has). Written by coord; alembic authors the DDL.';
+
+
+--
+-- Name: COLUMN parity_reports.skew_commits; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.parity_reports.skew_commits IS 'Commits the development build is ahead of the release. 0 is a same-commit reading. NULL is unknown and never means 0; the reason is in report.';
+
+
+--
 -- Name: pending_installations; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -12826,6 +13094,131 @@ COMMENT ON COLUMN coord.recurring_agents.task_spec IS 'Full serialized Scheduled
 --
 
 COMMENT ON COLUMN coord.recurring_agents.version IS 'Bumped by coord on every write of this row. History and display only: what a device applied is compared by the resolved-spec digest (recurring_agent_device_status.applied_digest), since a catalog fix moves no row version.';
+
+
+--
+-- Name: register_flow_daily; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.register_flow_daily (
+    id bigint NOT NULL,
+    tenant_id uuid,
+    register text NOT NULL,
+    class text NOT NULL,
+    day date NOT NULL,
+    open_end bigint,
+    arrivals bigint NOT NULL,
+    departures bigint NOT NULL,
+    departures_by_exit jsonb NOT NULL,
+    residual bigint,
+    not_reobserved_24h bigint,
+    blind bigint,
+    oldest_open_age_seconds bigint,
+    complete boolean NOT NULL,
+    written_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_register_flow_daily_alerts_only CHECK (((register = 'alerts'::text) OR ((not_reobserved_24h IS NULL) AND (blind IS NULL)))),
+    CONSTRAINT ck_register_flow_daily_exits_object CHECK ((jsonb_typeof(departures_by_exit) = 'object'::text)),
+    CONSTRAINT ck_register_flow_daily_exits_present CHECK (((departures = 0) = (departures_by_exit = '{}'::jsonb))),
+    CONSTRAINT ck_register_flow_daily_non_negative CHECK (((arrivals >= 0) AND (departures >= 0) AND ((open_end IS NULL) OR (open_end >= 0)) AND ((not_reobserved_24h IS NULL) OR (not_reobserved_24h >= 0)) AND ((blind IS NULL) OR (blind >= 0)) AND ((oldest_open_age_seconds IS NULL) OR (oldest_open_age_seconds >= 0)))),
+    CONSTRAINT ck_register_flow_daily_register CHECK ((register = ANY (ARRAY['alerts'::text, 'gates'::text, 'questions'::text, 'findings'::text])))
+);
+
+
+--
+-- Name: TABLE register_flow_daily; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.register_flow_daily IS 'Stock, arrivals and departures per tenant, register, class and UTC day. NEVER SWEPT: it is the history that outlives the source rows and the hourly table. complete = false means an hour of that day is missing or incomplete. Plan 2026-12-10-coords-deviation-registers-keep-no-history-of-their-flows (D2).';
+
+
+--
+-- Name: register_flow_daily_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.register_flow_daily ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.register_flow_daily_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: register_flow_hourly; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.register_flow_hourly (
+    id bigint NOT NULL,
+    tenant_id uuid,
+    register text NOT NULL,
+    class text NOT NULL,
+    hour timestamp with time zone NOT NULL,
+    open_end bigint,
+    arrivals bigint NOT NULL,
+    departures bigint NOT NULL,
+    departures_by_exit jsonb NOT NULL,
+    residual bigint,
+    not_reobserved_24h bigint,
+    blind bigint,
+    oldest_open_age_seconds bigint,
+    written_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_register_flow_hourly_alerts_only CHECK (((register = 'alerts'::text) OR ((not_reobserved_24h IS NULL) AND (blind IS NULL)))),
+    CONSTRAINT ck_register_flow_hourly_exits_object CHECK ((jsonb_typeof(departures_by_exit) = 'object'::text)),
+    CONSTRAINT ck_register_flow_hourly_exits_present CHECK (((departures = 0) = (departures_by_exit = '{}'::jsonb))),
+    CONSTRAINT ck_register_flow_hourly_non_negative CHECK (((arrivals >= 0) AND (departures >= 0) AND ((open_end IS NULL) OR (open_end >= 0)) AND ((not_reobserved_24h IS NULL) OR (not_reobserved_24h >= 0)) AND ((blind IS NULL) OR (blind >= 0)) AND ((oldest_open_age_seconds IS NULL) OR (oldest_open_age_seconds >= 0)))),
+    CONSTRAINT ck_register_flow_hourly_on_the_hour CHECK ((date_trunc('hour'::text, (hour AT TIME ZONE 'UTC'::text)) = (hour AT TIME ZONE 'UTC'::text))),
+    CONSTRAINT ck_register_flow_hourly_register CHECK ((register = ANY (ARRAY['alerts'::text, 'gates'::text, 'questions'::text, 'findings'::text]))),
+    CONSTRAINT ck_register_flow_hourly_residual_needs_stock CHECK (((residual IS NULL) OR (open_end IS NOT NULL)))
+);
+
+
+--
+-- Name: TABLE register_flow_hourly; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.register_flow_hourly IS 'Stock, arrivals and departures per tenant, register, class and hour. An hour is written once and never recomputed. No row here means zero ONLY if coord.register_flow_hours has that register and hour with status folded and the hour is inside the retention; otherwise it is UNKNOWN. Kept 90 days, and only deleted once its day is in coord.register_flow_daily. Plan 2026-12-10-coords-deviation-registers-keep-no-history-of-their-flows (D2).';
+
+
+--
+-- Name: register_flow_hourly_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.register_flow_hourly ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.register_flow_hourly_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: register_flow_hours; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.register_flow_hours (
+    register text NOT NULL,
+    hour timestamp with time zone NOT NULL,
+    status text NOT NULL,
+    reason text,
+    basis text NOT NULL,
+    written_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_register_flow_hours_basis CHECK ((basis = ANY (ARRAY['live'::text, 'backfill'::text]))),
+    CONSTRAINT ck_register_flow_hours_incomplete_says_why CHECK (((status <> 'incomplete'::text) OR ((reason IS NOT NULL) AND (btrim(reason) <> ''::text)))),
+    CONSTRAINT ck_register_flow_hours_on_the_hour CHECK ((date_trunc('hour'::text, (hour AT TIME ZONE 'UTC'::text)) = (hour AT TIME ZONE 'UTC'::text))),
+    CONSTRAINT ck_register_flow_hours_register CHECK ((register = ANY (ARRAY['alerts'::text, 'gates'::text, 'questions'::text, 'findings'::text]))),
+    CONSTRAINT ck_register_flow_hours_status CHECK ((status = ANY (ARRAY['folded'::text, 'incomplete'::text])))
+);
+
+
+--
+-- Name: TABLE register_flow_hours; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.register_flow_hours IS 'One row per register and hour folded, even with no flow. NEVER SWEPT: a day in coord.register_flow_daily with no class row is a true zero only if all 24 of its hours are folded here. An hour with no row here was never folded, and one with status incomplete had lost source rows: both read UNKNOWN, never zero. Plan 2026-12-10-coords-deviation-registers-keep-no-history-of-their-flows (D2).';
 
 
 --
@@ -16977,7 +17370,7 @@ CREATE TABLE coord.verification_runs (
     CONSTRAINT verification_runs_skip_reason_length_check CHECK (((skip_reason IS NULL) OR ((char_length(skip_reason) <= 500) AND (btrim(skip_reason) <> ''::text)))),
     CONSTRAINT verification_runs_subcommand_length_check CHECK (((char_length(subcommand) >= 1) AND (char_length(subcommand) <= 64))),
     CONSTRAINT verification_runs_tree_sha_shape_check CHECK (((tree_sha IS NULL) OR (tree_sha ~ '^[0-9a-f]{7,64}$'::text))),
-    CONSTRAINT verification_runs_wrapper_check CHECK ((wrapper = ANY (ARRAY['cargo-guard'::text, 'cargo-verify'::text])))
+    CONSTRAINT verification_runs_wrapper_check CHECK ((wrapper = ANY (ARRAY['cargo-guard'::text, 'cargo-verify'::text, 'test-verify'::text])))
 );
 
 
@@ -16985,7 +17378,14 @@ CREATE TABLE coord.verification_runs (
 -- Name: TABLE verification_runs; Type: COMMENT; Schema: coord; Owner: -
 --
 
-COMMENT ON TABLE coord.verification_runs IS 'One row per Rust verification-wrapper invocation (cargo-guard.sh / cargo-verify.sh) and how it ended. Owned by coord; append-only.';
+COMMENT ON TABLE coord.verification_runs IS 'One row per verification-wrapper invocation (cargo-guard.sh / cargo-verify.sh / test-verify.sh) and how it ended. Owned by coord; append-only.';
+
+
+--
+-- Name: COLUMN verification_runs.wrapper; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.verification_runs.wrapper IS 'cargo-guard | cargo-verify | test-verify. The fleet verification wrapper that ran: the two Rust wrappers, or scripts/test-verify.sh (pytest / vitest). Closed by verification_runs_wrapper_check.';
 
 
 --
@@ -19782,16 +20182,8 @@ CREATE TABLE project.domain_knowledge (
     content text NOT NULL,
     tags jsonb DEFAULT '[]'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    content_embedding public.vector(384)
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
-
-
---
--- Name: COLUMN domain_knowledge.content_embedding; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.domain_knowledge.content_embedding IS '384-dim MiniLM embedding of the knowledge content';
 
 
 --
@@ -20174,10 +20566,7 @@ CREATE TABLE project.execution_issues (
     assigned_to_user_id uuid,
     resolution_notes text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    title_embedding public.vector(384),
-    description_embedding public.vector(384),
-    resolution_embedding public.vector(384)
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -20214,27 +20603,6 @@ COMMENT ON COLUMN project.execution_issues.error_details IS 'Detailed error info
 --
 
 COMMENT ON COLUMN project.execution_issues.metadata IS 'Additional issue metadata';
-
-
---
--- Name: COLUMN execution_issues.title_embedding; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.execution_issues.title_embedding IS '384-dim MiniLM embedding of the issue title';
-
-
---
--- Name: COLUMN execution_issues.description_embedding; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.execution_issues.description_embedding IS '384-dim MiniLM embedding of the issue description';
-
-
---
--- Name: COLUMN execution_issues.resolution_embedding; Type: COMMENT; Schema: project; Owner: -
---
-
-COMMENT ON COLUMN project.execution_issues.resolution_embedding IS '384-dim MiniLM embedding of the resolution notes';
 
 
 --
@@ -27511,14 +27879,6 @@ ALTER TABLE ONLY coord.attach_grants
 
 
 --
--- Name: attempt_audits attempt_audits_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
---
-
-ALTER TABLE ONLY coord.attempt_audits
-    ADD CONSTRAINT attempt_audits_pkey PRIMARY KEY (unit_id, attempt_id);
-
-
---
 -- Name: auth_observations auth_observations_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -27796,6 +28156,38 @@ ALTER TABLE ONLY coord.claims_audit
 
 ALTER TABLE ONLY coord.claude_account_usage
     ADD CONSTRAINT claude_account_usage_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: client_invitations client_invitations_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_invitations
+    ADD CONSTRAINT client_invitations_pkey PRIMARY KEY (invitation_id);
+
+
+--
+-- Name: client_request_replies client_request_replies_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_replies
+    ADD CONSTRAINT client_request_replies_pkey PRIMARY KEY (reply_id);
+
+
+--
+-- Name: client_request_submissions client_request_submissions_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_submissions
+    ADD CONSTRAINT client_request_submissions_pkey PRIMARY KEY (submission_id);
+
+
+--
+-- Name: client_requests client_requests_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_requests
+    ADD CONSTRAINT client_requests_pkey PRIMARY KEY (request_id);
 
 
 --
@@ -29113,6 +29505,14 @@ ALTER TABLE ONLY coord.page_spec_paths
 
 
 --
+-- Name: parity_reports parity_reports_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.parity_reports
+    ADD CONSTRAINT parity_reports_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: pending_installations pending_installations_installation_id_key; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -29520,6 +29920,30 @@ ALTER TABLE ONLY coord.recurring_agent_versions
 
 ALTER TABLE ONLY coord.recurring_agents
     ADD CONSTRAINT recurring_agents_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: register_flow_daily register_flow_daily_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.register_flow_daily
+    ADD CONSTRAINT register_flow_daily_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: register_flow_hourly register_flow_hourly_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.register_flow_hourly
+    ADD CONSTRAINT register_flow_hourly_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: register_flow_hours register_flow_hours_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.register_flow_hours
+    ADD CONSTRAINT register_flow_hours_pkey PRIMARY KEY (register, hour);
 
 
 --
@@ -30371,6 +30795,38 @@ ALTER TABLE ONLY coord.claude_account_usage
 
 
 --
+-- Name: client_request_replies uq_client_request_replies_tenant_id; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_replies
+    ADD CONSTRAINT uq_client_request_replies_tenant_id UNIQUE (tenant_id, reply_id);
+
+
+--
+-- Name: client_request_submissions uq_client_request_submissions_idempotency; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_submissions
+    ADD CONSTRAINT uq_client_request_submissions_idempotency UNIQUE (tenant_id, author_operator_id, idempotency_key);
+
+
+--
+-- Name: client_request_submissions uq_client_request_submissions_tenant_id; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_submissions
+    ADD CONSTRAINT uq_client_request_submissions_tenant_id UNIQUE (tenant_id, submission_id);
+
+
+--
+-- Name: client_requests uq_client_requests_tenant_id; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_requests
+    ADD CONSTRAINT uq_client_requests_tenant_id UNIQUE (tenant_id, request_id);
+
+
+--
 -- Name: computer_events uq_computer_events_client_event; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -30581,6 +31037,14 @@ ALTER TABLE ONLY coord.overlord_passes
 
 
 --
+-- Name: parity_reports uq_parity_reports_repo_run_platform; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.parity_reports
+    ADD CONSTRAINT uq_parity_reports_repo_run_platform UNIQUE (repo, run_id, platform);
+
+
+--
 -- Name: policy_clauses uq_policy_clauses_document_clause; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -30610,6 +31074,22 @@ ALTER TABLE ONLY coord.recurring_agent_versions
 
 ALTER TABLE ONLY coord.recurring_agents
     ADD CONSTRAINT uq_recurring_agents_tenant_name UNIQUE (tenant_id, name);
+
+
+--
+-- Name: register_flow_daily uq_register_flow_daily_key; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.register_flow_daily
+    ADD CONSTRAINT uq_register_flow_daily_key UNIQUE NULLS NOT DISTINCT (tenant_id, register, class, day);
+
+
+--
+-- Name: register_flow_hourly uq_register_flow_hourly_key; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.register_flow_hourly
+    ADD CONSTRAINT uq_register_flow_hourly_key UNIQUE NULLS NOT DISTINCT (tenant_id, register, class, hour);
 
 
 --
@@ -34890,6 +35370,13 @@ CREATE INDEX idx_agent_questions_agent_pending ON coord.agent_questions USING bt
 
 
 --
+-- Name: idx_agent_questions_client_open; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_agent_questions_client_open ON coord.agent_questions USING btree (tenant_id, created_at) WHERE ((audience = 'client'::text) AND (responded_at IS NULL) AND (withdrawn_at IS NULL));
+
+
+--
 -- Name: idx_agent_questions_effect_ref; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -35195,20 +35682,6 @@ CREATE INDEX idx_arming_proofs_tenant_repo_head ON coord.arming_proofs USING btr
 --
 
 CREATE INDEX idx_attach_grants_target_expires ON coord.attach_grants USING btree (target_device_id, expires_at);
-
-
---
--- Name: idx_attempt_audits_tenant; Type: INDEX; Schema: coord; Owner: -
---
-
-CREATE INDEX idx_attempt_audits_tenant ON coord.attempt_audits USING btree (tenant_id) WHERE (tenant_id IS NOT NULL);
-
-
---
--- Name: idx_attempt_audits_unit; Type: INDEX; Schema: coord; Owner: -
---
-
-CREATE INDEX idx_attempt_audits_unit ON coord.attempt_audits USING btree (unit_id, created_at DESC);
 
 
 --
@@ -37128,6 +37601,13 @@ CREATE INDEX idx_ptbe_open ON coord.primary_tree_branch_events USING btree (repo
 
 
 --
+-- Name: idx_register_flow_hourly_hour; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_register_flow_hourly_hour ON coord.register_flow_hourly USING btree (hour);
+
+
+--
 -- Name: idx_release_observations_observed_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -38507,6 +38987,62 @@ CREATE INDEX ix_claude_account_usage_tenant_updated ON coord.claude_account_usag
 
 
 --
+-- Name: ix_client_invitations_pending_email; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_invitations_pending_email ON coord.client_invitations USING btree (email_normalized) WHERE ((revoked_at IS NULL) AND (accepted_at IS NULL));
+
+
+--
+-- Name: ix_client_request_replies_request_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_request_replies_request_created ON coord.client_request_replies USING btree (tenant_id, request_id, created_at);
+
+
+--
+-- Name: ix_client_request_submissions_dispatched; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_request_submissions_dispatched ON coord.client_request_submissions USING btree (tenant_id, dispatched_at) WHERE (dispatched_at IS NOT NULL);
+
+
+--
+-- Name: ix_client_request_submissions_tenant_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_request_submissions_tenant_created ON coord.client_request_submissions USING btree (tenant_id, created_at);
+
+
+--
+-- Name: ix_client_request_submissions_undispatched; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_request_submissions_undispatched ON coord.client_request_submissions USING btree (tenant_id, dispatch_state) WHERE (dispatch_state <> 'dispatched'::text);
+
+
+--
+-- Name: ix_client_requests_author_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_requests_author_created ON coord.client_requests USING btree (author_operator_id, created_at);
+
+
+--
+-- Name: ix_client_requests_submission; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_requests_submission ON coord.client_requests USING btree (tenant_id, submission_id) WHERE (submission_id IS NOT NULL);
+
+
+--
+-- Name: ix_client_requests_tenant_status_created; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_client_requests_tenant_status_created ON coord.client_requests USING btree (tenant_id, status, created_at);
+
+
+--
 -- Name: ix_commit_observations_changed_files_gin; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -38990,6 +39526,13 @@ CREATE INDEX ix_notification_reads_actor ON coord.notification_reads USING btree
 
 
 --
+-- Name: ix_notifications_client_portal; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_notifications_client_portal ON coord.notifications USING btree (occurred_at, notification_id) WHERE (kind = ANY (ARRAY['client_question_asked'::text, 'client_answer_needs_confirmation'::text, 'client_question_answered'::text, 'client_intent_edited'::text, 'client_request_received'::text, 'client_request_updated'::text]));
+
+
+--
 -- Name: ix_notifications_occurred_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -39106,6 +39649,13 @@ CREATE INDEX ix_overlord_passes_tenant_runner ON coord.overlord_passes USING btr
 --
 
 CREATE INDEX ix_overlord_passes_tenant_started ON coord.overlord_passes USING btree (tenant_id, started_at DESC);
+
+
+--
+-- Name: ix_parity_reports_release_reading; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_parity_reports_release_reading ON coord.parity_reports USING btree (tenant_id, repo, published_tag, platform, generated_at);
 
 
 --
@@ -39834,6 +40384,27 @@ CREATE UNIQUE INDEX uq_ci_dispatches_active_proposal ON coord.ci_dispatches USIN
 --
 
 CREATE UNIQUE INDEX uq_ci_slot_leases_live_slot ON coord.ci_slot_leases USING btree (agent_id, pool_spec_id, slot) WHERE (state = ANY (ARRAY['minted'::text, 'busy'::text]));
+
+
+--
+-- Name: uq_client_invitations_pending; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_client_invitations_pending ON coord.client_invitations USING btree (tenant_id, email_normalized) WHERE ((revoked_at IS NULL) AND (accepted_at IS NULL));
+
+
+--
+-- Name: uq_client_requests_file; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_client_requests_file ON coord.client_requests USING btree (tenant_id, file_id) WHERE (file_id IS NOT NULL);
+
+
+--
+-- Name: uq_client_requests_intent_version; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_client_requests_intent_version ON coord.client_requests USING btree (tenant_id, intent_kind, intent_name, intent_to_version) WHERE (kind = 'intent_edit'::text);
 
 
 --
@@ -44254,13 +44825,6 @@ CREATE INDEX ix_discoveries_user_status ON project.discoveries USING btree (user
 
 
 --
--- Name: ix_domain_knowledge_content_embedding; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_domain_knowledge_content_embedding ON project.domain_knowledge USING ivfflat (content_embedding public.vector_cosine_ops) WITH (lists='10');
-
-
---
 -- Name: ix_domain_knowledge_project_id; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -44422,13 +44986,6 @@ CREATE INDEX ix_execution_issues_assigned_to_user_id ON project.execution_issues
 
 
 --
--- Name: ix_execution_issues_description_embedding; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_execution_issues_description_embedding ON project.execution_issues USING ivfflat (description_embedding public.vector_cosine_ops) WITH (lists='10');
-
-
---
 -- Name: ix_execution_issues_issue_type; Type: INDEX; Schema: project; Owner: -
 --
 
@@ -44489,13 +45046,6 @@ CREATE INDEX ix_execution_issues_state_name ON project.execution_issues USING bt
 --
 
 CREATE INDEX ix_execution_issues_status ON project.execution_issues USING btree (status);
-
-
---
--- Name: ix_execution_issues_title_embedding; Type: INDEX; Schema: project; Owner: -
---
-
-CREATE INDEX ix_execution_issues_title_embedding ON project.execution_issues USING ivfflat (title_embedding public.vector_cosine_ops) WITH (lists='10');
 
 
 --
@@ -46379,7 +46929,7 @@ ALTER TABLE ONLY coord.account_tenant_consents
 --
 
 ALTER TABLE ONLY coord.agent_logs
-    ADD CONSTRAINT agent_logs_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_logs_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE RESTRICT;
 
 
 --
@@ -46387,7 +46937,7 @@ ALTER TABLE ONLY coord.agent_logs
 --
 
 ALTER TABLE ONLY coord.agent_questions
-    ADD CONSTRAINT agent_questions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_questions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE RESTRICT;
 
 
 --
@@ -46435,7 +46985,7 @@ ALTER TABLE ONLY coord.agent_worktrees
 --
 
 ALTER TABLE ONLY coord.agent_worktrees
-    ADD CONSTRAINT agent_worktrees_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE SET NULL;
+    ADD CONSTRAINT agent_worktrees_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE RESTRICT;
 
 
 --
@@ -46524,6 +47074,86 @@ ALTER TABLE ONLY coord.claims_audit
 
 ALTER TABLE ONLY coord.claims_audit
     ADD CONSTRAINT claims_audit_device_id_fkey FOREIGN KEY (device_id) REFERENCES coord.devices(device_id) ON DELETE SET NULL;
+
+
+--
+-- Name: client_invitations client_invitations_accepted_operator_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_invitations
+    ADD CONSTRAINT client_invitations_accepted_operator_id_fkey FOREIGN KEY (accepted_operator_id) REFERENCES coord.operators(operator_id);
+
+
+--
+-- Name: client_invitations client_invitations_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_invitations
+    ADD CONSTRAINT client_invitations_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: client_request_replies client_request_replies_author_operator_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_replies
+    ADD CONSTRAINT client_request_replies_author_operator_id_fkey FOREIGN KEY (author_operator_id) REFERENCES coord.operators(operator_id) ON DELETE SET NULL;
+
+
+--
+-- Name: client_request_replies client_request_replies_request_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_replies
+    ADD CONSTRAINT client_request_replies_request_fkey FOREIGN KEY (tenant_id, request_id) REFERENCES coord.client_requests(tenant_id, request_id) ON DELETE CASCADE;
+
+
+--
+-- Name: client_request_replies client_request_replies_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_replies
+    ADD CONSTRAINT client_request_replies_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: client_request_submissions client_request_submissions_author_operator_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_submissions
+    ADD CONSTRAINT client_request_submissions_author_operator_id_fkey FOREIGN KEY (author_operator_id) REFERENCES coord.operators(operator_id) ON DELETE SET NULL;
+
+
+--
+-- Name: client_request_submissions client_request_submissions_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_request_submissions
+    ADD CONSTRAINT client_request_submissions_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: client_requests client_requests_author_operator_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_requests
+    ADD CONSTRAINT client_requests_author_operator_id_fkey FOREIGN KEY (author_operator_id) REFERENCES coord.operators(operator_id) ON DELETE SET NULL;
+
+
+--
+-- Name: client_requests client_requests_submission_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_requests
+    ADD CONSTRAINT client_requests_submission_fkey FOREIGN KEY (tenant_id, submission_id) REFERENCES coord.client_request_submissions(tenant_id, submission_id) ON DELETE CASCADE;
+
+
+--
+-- Name: client_requests client_requests_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.client_requests
+    ADD CONSTRAINT client_requests_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
 
 
 --
@@ -47075,7 +47705,7 @@ ALTER TABLE ONLY coord.maintenance_runs
 --
 
 ALTER TABLE ONLY coord.memories
-    ADD CONSTRAINT memories_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE SET NULL;
+    ADD CONSTRAINT memories_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE RESTRICT;
 
 
 --
