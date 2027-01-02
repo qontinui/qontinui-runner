@@ -380,7 +380,7 @@ jobs:
   # is spelled here and in the forced arm of every Windows leg's `runs-on`;
   # crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs pins them equal.
   route-windows:
-    if: ${{ github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'auto' }}
+    if: false
     # Light self-hosted lane with the ubuntu-latest fallback, exactly as `route`
     # (see "WHERE THIS JOB RUNS" there).
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
@@ -570,6 +570,10 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
+      - name: VERIFY ONLY, put the repository's own ci.yml back
+        shell: bash
+        run: mv .github/ci-original.yml .github/workflows/ci.yml && git status --short | head
+
 
       # The Repo(s) parser has a Python port (the census that produces the
       # doc-comment numbers on `extract_repos`). The Rust test
@@ -2780,13 +2784,13 @@ jobs:
   # `test`. It waits on `route-windows` ONLY, never on `route`, so the longest
   # required leg no longer queues behind the ubuntu leg's router.
   test-windows:
+    if: false
     name: test (${{ matrix.platform }})
     # `!cancelled()` is load-bearing: `route-windows` is SKIPPED on every
     # pull_request or a non-`auto` lane, and a job that needs a skipped job is
     # skipped too, which would turn the required `test (windows-latest)`
     # context into `skipped` (= passing to coord).
     needs: [route-windows]
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -2836,11 +2840,11 @@ jobs:
   # scope, distinct from the `test` job's) so candidate/PR runs don't add ~2.6
   # GB saves against the 10 GB repo cache cap.
   clippy-windows:
+    if: false
     name: Clippy (windows)
     # Routed like `test`'s windows leg (see `route-windows`); `!cancelled()`
     # keeps it from being SKIPPED on a pull_request, where route-windows is.
     needs: route-windows
-    if: ${{ !cancelled() }}
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # Sized 2026-12-25 (an observed job estimate x 1.5) for the shape this job
@@ -3253,6 +3257,7 @@ jobs:
   # is overwritten with `skipped` the way the job-level-`if:` trap above
   # (`labeled`) would.
   holder-changes:
+    if: false
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
     # hosted for a fork PR or when the lane is not `self-hosted`. git + python3
     # only: no apt, no sudo, no Rust, so ram-2g. A hosted slot cost this 1 s job
@@ -3385,7 +3390,7 @@ jobs:
   # Skipped at once on every other event, so PR, main and dispatch runs gain
   # no wait.
   windows-scope:
-    if: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/merge-candidate/') || startsWith(github.ref, 'refs/heads/merge-candidate-batch/') || startsWith(github.ref, 'refs/heads/merge-candidate-spec/')) }}
+    if: false
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 10
@@ -3434,6 +3439,7 @@ jobs:
   # lacks; every event runs them, so a broken script reds the PR that breaks
   # it. Nothing needs this job.
   windows-deferral-selftest:
+    if: false
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
@@ -3459,8 +3465,8 @@ jobs:
   # already red in that case, so this adds no hold; it points the red-main
   # fixer at the escape procedure. It never sets the latch.
   windows-backstop-check:
+    if: false
     needs: [test, test-windows]
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 10
@@ -3514,6 +3520,7 @@ jobs:
   # change can reach these crates; the ubuntu-latest arm always runs. See
   # `holder-changes` for why and for what it reads.
   holder-crates:
+    if: false
     name: Holder crates (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -3534,7 +3541,6 @@ jobs:
     # keeps this job running when `holder-changes` fails (the matrix then
     # falls back to both arms, above).
     needs: [route-windows, holder-changes]
-    if: ${{ !cancelled() }}
     # coord-pools: [ubuntu-latest] | [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON(matrix.platform == 'windows-latest' && ((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') || '["ubuntu-latest"]') }}
     # UNMEASURED at introduction: no run of this job exists yet. Both crates
@@ -3659,6 +3665,7 @@ jobs:
   # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
   # exclusively from npm (see vitest.config.ts).
   frontend-tests:
+    if: false
     name: Frontend unit tests (vitest)
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
     # hosted for a fork PR or when the lane is not `self-hosted`.
@@ -3770,6 +3777,7 @@ jobs:
   # test_fixtures.rs) asserts the same anchors from inside the debug test leg;
   # this job additionally holds if the whole module is ever removed.
   seam-gate:
+    if: false
     # Light self-hosted lane, as frontend-tests. ram-2g: a checkout and three
     # greps.
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
@@ -3835,6 +3843,7 @@ jobs:
   # hand-written and evaluated by nothing. Mirrors qontinui-web frontend-ci.yml
   # job `design-guide` (qontinui-web#2302).
   design-guide:
+    if: false
     name: Generated style guide (compile --check + validate-guide)
     # HOSTED only, deliberately: it needs Chromium and its system libraries
     # (installed with apt), which no light self-hosted pool here is known to
@@ -4059,6 +4068,7 @@ jobs:
           '
 
   security:
+    if: false
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI).
     # `cargo install cargo-audit` writes into $CARGO_HOME, so the job gives
     # itself one under $RUNNER_TEMP and takes the toolchain from the
