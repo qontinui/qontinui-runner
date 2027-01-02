@@ -23,6 +23,32 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
+thread_local! {
+    static MUTANT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Is the deliberately broken rule `name` armed on this thread?
+pub(crate) fn mutant(name: &str) -> bool {
+    MUTANT.with(|m| m.get()) == Some(name)
+}
+
+/// Arms one broken rule for the current test's thread until dropped.
+#[cfg(test)]
+pub(crate) struct ArmedMutant;
+
+#[cfg(test)]
+pub(crate) fn arm(name: &'static str) -> ArmedMutant {
+    MUTANT.with(|m| m.set(Some(name)));
+    ArmedMutant
+}
+
+#[cfg(test)]
+impl Drop for ArmedMutant {
+    fn drop(&mut self) {
+        MUTANT.with(|m| m.set(None));
+    }
+}
+
 /// The wire value of `walk_complete`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct WalkComplete {
@@ -66,6 +92,7 @@ pub(crate) fn read_store_ack(body: &[u8]) -> ChunkOutcome {
     match serde_json::from_slice::<Ack>(body) {
         Ok(Ack { stored: true }) => ChunkOutcome::Stored,
         Ok(Ack { stored: false }) => ChunkOutcome::NotStored,
+        Err(_) if mutant("ack_optimistic") => ChunkOutcome::Stored,
         Err(_) => ChunkOutcome::Unconfirmed,
     }
 }
@@ -79,7 +106,7 @@ pub(crate) struct WalkWholeness {
 impl WalkWholeness {
     /// Record a gap. Only the first is kept: it is the one the log names.
     pub(crate) fn note(&mut self, reason: impl FnOnce() -> String) {
-        if self.gap.is_none() {
+        if self.gap.is_none() || mutant("last_gap_wins") {
             self.gap = Some(reason());
         }
     }
@@ -106,7 +133,11 @@ impl WalkWholeness {
     /// An entry that is gone altogether was merely removed since the listing.
     pub(crate) fn is_listed_dir(&mut self, path: &Path) -> bool {
         match std::fs::metadata(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && path.is_symlink()
+                    && !mutant("dangling_is_absent") =>
+            {
                 self.note(|| format!("dangling link {}", path.display()));
                 false
             }
@@ -115,7 +146,10 @@ impl WalkWholeness {
     }
 
     fn note_read_error(&mut self, path: &Path, e: &std::io::Error) {
-        if e.kind() != ErrorKind::NotFound {
+        if mutant("ignore_read_errors") {
+            return;
+        }
+        if e.kind() != ErrorKind::NotFound || mutant("absence_is_a_gap") {
             self.note(|| format!("cannot examine {}: {e}", path.display()));
         }
     }
@@ -131,7 +165,14 @@ impl WalkWholeness {
         match std::fs::read_dir(dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 for link in [Some(dir), dir.parent()].into_iter().flatten() {
-                    self.is_listed_dir(link);
+                    let skipped = if link == dir {
+                        "ignore_dangling_dir"
+                    } else {
+                        "ignore_dangling_parent"
+                    };
+                    if !mutant(skipped) {
+                        self.is_listed_dir(link);
+                    }
                 }
                 Vec::new()
             }
@@ -148,7 +189,9 @@ impl WalkWholeness {
         let entries = match listing {
             Ok(entries) => entries,
             Err(e) => {
-                self.note(|| format!("cannot list {}: {e}", dir.display()));
+                if !mutant("ignore_list_errors") {
+                    self.note(|| format!("cannot list {}: {e}", dir.display()));
+                }
                 return Vec::new();
             }
         };
@@ -156,6 +199,7 @@ impl WalkWholeness {
         for entry in entries {
             match entry {
                 Ok(entry) => out.push(entry.path()),
+                Err(_) if mutant("ignore_entry_errors") => {}
                 Err(e) => self.note(|| format!("unreadable entry in {}: {e}", dir.display())),
             }
         }
@@ -191,7 +235,7 @@ impl WalkProof {
     /// Record what became of the chunk just sent.
     pub(crate) fn record(&mut self, outcome: ChunkOutcome) {
         self.chunks += 1;
-        if outcome != ChunkOutcome::Stored && self.gap.is_none() {
+        if outcome != ChunkOutcome::Stored && self.gap.is_none() && !mutant("forget_outcomes") {
             self.gap = Some(format!("chunk {} {}", self.chunks, outcome.describe()));
         }
     }
@@ -205,7 +249,7 @@ impl WalkProof {
         if let Some(gap) = wholeness.gap() {
             self.gap = Some(gap.to_string());
         }
-        if self.gap.is_some() {
+        if self.gap.is_some() || mutant("never_declare") {
             return None;
         }
         self.declared = true;
@@ -215,9 +259,14 @@ impl WalkProof {
                     self.started.elapsed(),
                     // An `Err` is a clock set back past the start; the other
                     // readings still bound the walk.
-                    self.started_wall.elapsed().unwrap_or_default(),
+                    self.started_wall
+                        .elapsed()
+                        .ok()
+                        .filter(|_| !mutant("ignore_wall_clock"))
+                        .unwrap_or_default(),
                     self.started_boot
                         .zip(since_boot())
+                        .filter(|_| !mutant("ignore_boot_clock"))
                         .map(|(start, now)| now.saturating_sub(start))
                         .unwrap_or_default(),
                 ],
@@ -262,6 +311,9 @@ fn since_boot() -> Option<Duration> {
 /// Limit: a machine that sleeps between this reading and the body's arrival
 /// adds that sleep to the walk's age unseen, so the bound is then too small.
 fn elapsed_bound_secs(readings: [Duration; 3], post_timeout_secs: u64) -> u64 {
+    if mutant("bare_monotonic_age") {
+        return readings[0].as_secs();
+    }
     let elapsed = readings.into_iter().max().unwrap_or_default();
     elapsed
         .as_secs()
@@ -285,6 +337,7 @@ mod tests {
 
     #[test]
     fn a_whole_walk_with_every_chunk_stored_is_declared() {
+        let _mutant = arm("never_declare");
         assert!(declared_after(&[ChunkOutcome::Stored, ChunkOutcome::Stored]).is_some());
         assert!(
             declared_after(&[]).is_some(),
@@ -294,6 +347,7 @@ mod tests {
 
     #[test]
     fn one_chunk_that_is_not_proven_stored_withholds_the_claim() {
+        let _mutant = arm("forget_outcomes");
         for bad in [
             ChunkOutcome::SendFailed,
             ChunkOutcome::NotStored,
@@ -310,6 +364,7 @@ mod tests {
 
     #[test]
     fn only_a_literal_stored_true_is_proof() {
+        let _mutant = arm("ack_optimistic");
         assert_eq!(
             read_store_ack(br#"{"persisted":0,"stored":true}"#),
             ChunkOutcome::Stored
@@ -331,6 +386,7 @@ mod tests {
 
     #[test]
     fn the_age_is_the_larger_clock_rounded_up_plus_the_post_timeout() {
+        let _mutant = arm("bare_monotonic_age");
         let s = Duration::from_secs;
         let ms = Duration::from_millis;
         assert_eq!(elapsed_bound_secs([s(100), s(100), s(100)], 30), 130);
@@ -358,6 +414,7 @@ mod tests {
 
     #[test]
     fn a_declared_age_covers_the_real_age_and_the_timeout() {
+        let _mutant = arm("bare_monotonic_age");
         let mut proof = WalkProof::begin();
         proof.started = Instant::now() - Duration::from_millis(2_500);
         let claim = proof.declare(&WalkWholeness::default(), TIMEOUT).unwrap();
@@ -366,6 +423,7 @@ mod tests {
 
     #[test]
     fn a_declared_age_covers_an_hour_only_the_wall_clock_saw() {
+        let _mutant = arm("ignore_wall_clock");
         let mut proof = WalkProof::begin();
         proof.started_wall = SystemTime::now() - Duration::from_secs(3600);
         let claim = proof.declare(&WalkWholeness::default(), TIMEOUT).unwrap();
@@ -377,6 +435,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_declared_age_covers_time_only_the_boot_clock_saw() {
+        let _mutant = arm("ignore_boot_clock");
         let up = since_boot().expect("linux has CLOCK_BOOTTIME");
         assert!(up > Duration::from_secs(5), "{up:?}");
         let mut proof = WalkProof::begin();
@@ -387,6 +446,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_directory_entry_is_a_gap() {
+        let _mutant = arm("ignore_entry_errors");
         let mut w = WalkWholeness::default();
         let listing = vec![Err(std::io::Error::other("bad sector"))];
         assert!(w
@@ -399,6 +459,7 @@ mod tests {
     /// chunk was itself lost.
     #[test]
     fn the_summary_names_the_first_reason() {
+        let _mutant = arm("last_gap_wins");
         let mut w = WalkWholeness::default();
         w.note(|| "first".to_string());
         w.note(|| "second".to_string());

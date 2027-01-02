@@ -119,7 +119,9 @@ use super::canonical_paths::{
 };
 use super::fs_capacity::{fs_capacity, InodeReading};
 use super::temp_volumes::{probe_temp_volumes, TempVolumeReport};
-use super::walk_proof::{read_store_ack, ChunkOutcome, WalkComplete, WalkProof, WalkWholeness};
+use super::walk_proof::{
+    mutant, read_store_ack, ChunkOutcome, WalkComplete, WalkProof, WalkWholeness,
+};
 use crate::ci_node::admission::MountReading;
 // The trunk resolver used to live here, private. It now backs four call sites
 // across the binary (this census, the reclaim-safety probe, the fleet tree
@@ -595,7 +597,7 @@ impl ChunkEmitter {
             let _ = self.tx.send(CensusChunk {
                 rows,
                 volumes: None,
-                wholeness: None,
+                wholeness: mutant("every_chunk_declares").then(WalkWholeness::default),
             });
         }
     }
@@ -786,6 +788,7 @@ impl ChunkPoster {
     ) -> WorktreeCensusReq {
         WorktreeCensusReq {
             temp_volumes,
+            walk_complete: mutant("volumes_declare").then_some(WalkComplete { elapsed_secs: 1 }),
             ..self.body(volumes, Vec::new(), cargo_locks)
         }
     }
@@ -2404,6 +2407,9 @@ fn git_registered_worktrees(canonical: &Path, wholeness: &mut WalkWholeness) -> 
     ) {
         ProbeOutcome::Captured(stdout) => stdout,
         ProbeOutcome::Degraded(reason) => {
+            if mutant("ignore_git_failure") {
+                return Vec::new();
+            }
             wholeness.note(|| format!("git worktree list failed in {canonical_str}: {reason:?}"));
             return Vec::new();
         }
@@ -2420,11 +2426,12 @@ fn parse_worktree_list(
     wholeness: &mut WalkWholeness,
 ) -> Vec<PathBuf> {
     let text = String::from_utf8_lossy(stdout);
-    if matches!(text, std::borrow::Cow::Owned(_)) {
+    if matches!(text, std::borrow::Cow::Owned(_)) && !mutant("ignore_bad_utf8") {
         wholeness.note(|| format!("git worktree list in {} is not UTF-8", canonical.display()));
     }
     text.lines()
         .filter_map(|line| line.strip_prefix("worktree "))
+        .map(|p| if mutant("trim_paths") { p.trim() } else { p })
         .map(PathBuf::from)
         .collect()
 }
@@ -2480,6 +2487,7 @@ fn is_linked_worktree_dir(path: &Path, wholeness: &mut WalkWholeness) -> bool {
     match probe_clone_rootness(path) {
         CloneRootness::NotCloneRoot => true,
         CloneRootness::CloneRoot => false,
+        CloneRootness::Undetermined if mutant("undetermined_is_a_clone") => false,
         CloneRootness::Undetermined => {
             wholeness.note(|| {
                 format!(
@@ -2508,10 +2516,11 @@ fn note_unread_worktree_links(dir: &Path, wholeness: &mut WalkWholeness) {
     let mut links = entries.iter().filter(|p| p.is_symlink()).peekable();
     let volume_is_there = |link: &PathBuf| {
         link.exists()
-            || std::fs::read_link(link)
-                .is_ok_and(|to| dir.join(to).parent().is_some_and(Path::is_dir))
+            || !mutant("only_live_links_count")
+                && std::fs::read_link(link)
+                    .is_ok_and(|to| dir.join(to).parent().is_some_and(Path::is_dir))
     };
-    if links.peek().is_some() && !links.any(volume_is_there) {
+    if !mutant("ignore_dead_links") && links.peek().is_some() && !links.any(volume_is_there) {
         wholeness.note(|| {
             format!(
                 "every link in {} dangles, and no directory they point into exists",
@@ -2554,7 +2563,7 @@ fn note_unread_worktree_root(
     };
     let holds_a_dir = std::fs::read_dir(dir)
         .is_ok_and(|entries| entries.flatten().any(|entry| entry.path().is_dir()));
-    if !holds_a_dir {
+    if !holds_a_dir && !mutant("ignore_empty_root") {
         wholeness.note(|| {
             format!(
                 "{} is not found and {} holds no directory (unmounted?); if it was deleted, \
@@ -3019,8 +3028,12 @@ fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus))
         let name = match path.file_name().and_then(|n| n.to_str()) {
             // Only these can be repo roots, so only these may cost the walk
             // its wholeness when they cannot be read.
-            Some(n) if n.starts_with("qontinui-") => n.to_string(),
-            Some(SCRIPT_WORKTREE_ROOT_DIRNAME) => {
+            Some(n) if n.starts_with("qontinui-") || mutant("examine_every_entry") => n.to_string(),
+            Some(SCRIPT_WORKTREE_ROOT_DIRNAME) if !mutant("skip_agent_worktrees") => {
+                if mutant("walk_skips_the_links") {
+                    wholeness.is_listed_dir(&path);
+                    continue;
+                }
                 note_unread_worktree_links(&path, &mut wholeness);
                 continue;
             }

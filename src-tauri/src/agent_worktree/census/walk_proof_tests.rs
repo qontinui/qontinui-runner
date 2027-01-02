@@ -39,6 +39,7 @@ fn walk(root: &Path) -> (Vec<WorktreeCensus>, WalkWholeness) {
 /// a hand-back waits on.
 #[test]
 fn a_missing_claude_dir_and_a_removed_worktree_leave_the_walk_whole() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("absence_is_a_gap");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let gone = root.path().join("gone");
@@ -55,6 +56,7 @@ fn a_missing_claude_dir_and_a_removed_worktree_leave_the_walk_whole() {
 
 #[test]
 fn an_unlistable_root_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_list_errors");
     let root = tempfile::tempdir().unwrap();
     let (_, wholeness) = walk(&root.path().join("not-there"));
     assert!(wholeness.gap().unwrap().contains("cannot list"));
@@ -62,6 +64,7 @@ fn an_unlistable_root_is_a_gap() {
 
 #[test]
 fn an_existing_claude_worktrees_that_cannot_be_listed_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_list_errors");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     std::fs::create_dir(repo.join(".claude")).unwrap();
@@ -72,6 +75,7 @@ fn an_existing_claude_worktrees_that_cannot_be_listed_is_a_gap() {
 
 #[test]
 fn a_failed_git_worktree_list_is_a_gap_that_names_the_repo() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_git_failure");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let broken = root.path().join("qontinui-broken");
@@ -98,6 +102,7 @@ fn a_failed_git_worktree_list_is_a_gap_that_names_the_repo() {
 #[cfg(unix)]
 #[test]
 fn a_candidate_that_cannot_be_examined_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_read_errors");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let wts = repo.join(".claude").join("worktrees");
@@ -113,6 +118,7 @@ fn a_candidate_that_cannot_be_examined_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn a_worktree_left_out_because_it_is_unreadable_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("undetermined_is_a_clone");
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let clone = dir.path().join("clone");
@@ -138,6 +144,7 @@ fn a_worktree_left_out_because_it_is_unreadable_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn a_directory_whose_git_is_a_link_is_left_out_as_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("undetermined_is_a_clone");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let wt = repo.join(".claude").join("worktrees").join("lane");
@@ -155,6 +162,7 @@ fn a_directory_whose_git_is_a_link_is_left_out_as_a_gap() {
 #[cfg(unix)]
 #[test]
 fn a_dangling_agent_worktrees_link_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("skip_agent_worktrees");
     let _amb = crate::test_env::isolated_ambient();
     let (root, _repo) = workspace();
     let unmounted = root.path().join("unmounted");
@@ -170,6 +178,7 @@ fn a_dangling_agent_worktrees_link_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn agent_worktrees_links_that_all_dangle_are_one_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_dead_links");
     let dir = tempfile::tempdir().unwrap();
     let allocations = dir.path().join("agent-worktrees");
     std::fs::create_dir_all(allocations.join("a-real-dir")).unwrap();
@@ -196,6 +205,7 @@ fn agent_worktrees_links_that_all_dangle_are_one_gap() {
 #[cfg(unix)]
 #[test]
 fn leftover_links_into_a_volume_that_is_there_are_no_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("only_live_links_count");
     let dir = tempfile::tempdir().unwrap();
     let allocations = dir.path().join("agent-worktrees");
     std::fs::create_dir(&allocations).unwrap();
@@ -215,6 +225,7 @@ fn leftover_links_into_a_volume_that_is_there_are_no_gap() {
 #[cfg(unix)]
 #[test]
 fn a_walk_reads_the_agent_worktrees_links() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("walk_skips_the_links");
     let _amb = crate::test_env::isolated_ambient();
     let (root, _repo) = workspace();
     let allocations = root.path().join("agent-worktrees");
@@ -230,6 +241,7 @@ fn a_walk_reads_the_agent_worktrees_links() {
 /// it is there, and the missing worktree is then a removed one.
 #[test]
 fn a_registered_worktree_missing_from_an_empty_root_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_empty_root");
     const OVERRIDES: &[&str] = &["QONTINUI_WORKTREE_ROOT", "COORD_WORKTREE_ROOT"];
     let _amb = crate::test_env::isolated_ambient();
     let _env = crate::test_env::EnvVarRestore::capture(OVERRIDES);
@@ -260,6 +272,7 @@ fn a_registered_worktree_missing_from_an_empty_root_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn a_dangling_claude_link_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_dangling_parent");
     let dir = tempfile::tempdir().unwrap();
     let unmounted = dir.path().join("unmounted");
     let claude = dir.path().join(".claude");
@@ -279,6 +292,7 @@ fn a_dangling_claude_link_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn a_dangling_claude_worktrees_link_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_dangling_dir");
     let dir = tempfile::tempdir().unwrap();
     let wts = dir.path().join("worktrees");
     std::os::unix::fs::symlink(dir.path().join("gone"), &wts).unwrap();
@@ -289,6 +303,7 @@ fn a_dangling_claude_worktrees_link_is_a_gap() {
 
 #[test]
 fn worktree_list_output_that_is_not_utf8_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("ignore_bad_utf8");
     let mut wholeness = WalkWholeness::default();
     let out = b"worktree /w/a\nHEAD 1\n\nworktree /w/\xff\n";
     let paths = parse_worktree_list(out, Path::new("/w/repo"), &mut wholeness);
@@ -299,6 +314,7 @@ fn worktree_list_output_that_is_not_utf8_is_a_gap() {
 
 #[test]
 fn worktree_list_paths_are_kept_verbatim() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("trim_paths");
     let mut wholeness = WalkWholeness::default();
     let out = b"worktree /w/ends in a space \nHEAD 1\n\nworktree C:/w/b\r\nHEAD 2\r\n";
     let paths = parse_worktree_list(out, Path::new("/w/repo"), &mut wholeness);
@@ -313,6 +329,7 @@ fn worktree_list_paths_are_kept_verbatim() {
 #[cfg(unix)]
 #[test]
 fn a_listed_entry_that_is_a_dangling_link_is_a_gap() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("dangling_is_absent");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let unmounted = root.path().join("unmounted");
@@ -340,6 +357,7 @@ fn a_listed_entry_that_is_a_dangling_link_is_a_gap() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_entry_that_is_no_repo_costs_nothing() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("examine_every_entry");
     let _amb = crate::test_env::isolated_ambient();
     let (root, _repo) = workspace();
     let other = root.path().join("scratch");
@@ -411,6 +429,7 @@ const STORED: (u16, &str) = (200, r#"{"accepted":1,"persisted":1,"stored":true}"
 
 #[tokio::test]
 async fn only_the_final_chunk_of_a_stored_walk_carries_walk_complete() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("every_chunk_declares");
     let bodies = send_walk(vec![STORED, STORED]).await;
     for body in &bodies[..2] {
         assert!(body.get("walk_complete").is_none(), "{body}");
@@ -425,6 +444,7 @@ async fn only_the_final_chunk_of_a_stored_walk_carries_walk_complete() {
 
 #[tokio::test]
 async fn one_unproven_chunk_keeps_walk_complete_off_the_wire() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("forget_outcomes");
     for bad in [
         (503, r#"{"stored":true}"#),
         (200, r#"{"accepted":1,"persisted":0,"stored":false}"#),
@@ -443,6 +463,7 @@ async fn one_unproven_chunk_keeps_walk_complete_off_the_wire() {
 /// The path the periodic census runs: a real walk of a real workspace.
 #[tokio::test]
 async fn a_real_walk_declares_itself_and_a_broken_one_does_not() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("never_declare");
     let _amb = crate::test_env::isolated_ambient();
     let (root, repo) = workspace();
     let (url, seen) = loopback_coord(Vec::new()).await;
@@ -469,6 +490,7 @@ async fn a_real_walk_declares_itself_and_a_broken_one_does_not() {
 /// them.
 #[tokio::test]
 async fn a_volumes_only_body_never_carries_walk_complete() {
+    let _mutant = crate::agent_worktree::walk_proof::arm("volumes_declare");
     let _amb = crate::test_env::isolated_ambient();
     let (url, seen) = loopback_coord(Vec::new()).await;
     let volume = VolumeReport {
