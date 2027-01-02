@@ -3965,13 +3965,13 @@ fn emit_skipped(app: &tauri::AppHandle, record: &TerminalSessionRecord, src: &st
     }
 }
 
-/// The gate identity a migrated continuation is respawned with. The consuming
+/// The gate identity a migrated or crash-resumed continuation is respawned with. The consuming
 /// device is the one CARRIED across the hop when present — a boot-restored
 /// continuation may have been claimed by a device id other than this boot's,
 /// and coord's outcome UPDATE is keyed `AND continuation_consumed_by` — and this
 /// boot's local id otherwise. `None` when the session was not a gate
 /// continuation, or no device id is known (nothing could report anyway).
-fn carried_gate_identity_for(
+pub(crate) fn carried_gate_identity_for(
     c: &crate::agent_runtime::CarriedContinuation,
     local_device_id: Option<uuid::Uuid>,
 ) -> Option<crate::commands::terminal::GateIdentity> {

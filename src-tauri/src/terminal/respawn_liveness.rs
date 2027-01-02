@@ -276,6 +276,8 @@ pub(crate) trait RespawnEffects {
 pub(crate) trait PaneOps: Send + Sync {
     /// Close a pane. `Err` when it was already gone.
     fn close(&self, terminal_id: &str) -> Result<(), String>;
+    /// [`crate::terminal::TerminalManager::move_isolated_edit_ctx`].
+    fn move_isolated_edit_ctx(&self, from: &str, to: &str);
     /// Is the pane still there with its child running?
     fn alive(&self, terminal_id: &str) -> bool;
     /// Does the pane still HOST a CLI — a live `claude` process in its
@@ -309,6 +311,9 @@ impl PaneOps for ManagerPanes {
         // it, which would hide every respawn close behind the trait.
         let manager = &self.0;
         manager.close(terminal_id)
+    }
+    fn move_isolated_edit_ctx(&self, from: &str, to: &str) {
+        self.0.move_isolated_edit_ctx(from, to);
     }
     fn alive(&self, terminal_id: &str) -> bool {
         self.0.get(terminal_id).is_some_and(|s| s.is_alive())
@@ -1066,11 +1071,13 @@ pub(crate) async fn confirm_respawn<E: RespawnEffects>(
     }
 }
 
-/// Mark `from` superseded by `to`, then close `from`. A close that fails (the
+/// Mark `from` superseded by `to`, give `to` the worktree claims the session
+/// works under, then close `from`. A close that fails (the
 /// pane was already gone) withdraws the mark, so the register holds only
 /// closes still expected.
 fn hand_off(store: &SessionLifecycleStore, panes: &dyn PaneOps, from: &str, to: &str) {
     store.mark_terminal_superseded(from, to);
+    panes.move_isolated_edit_ctx(from, to);
     if let Err(e) = panes.close(from) {
         store.unmark_terminal_superseded(from);
         info!(from, to, error = %e, "respawn-liveness: superseded pane was already gone");
@@ -1291,6 +1298,31 @@ mod tests {
         }
     }
 
+    /// The superseded pane's worktree claims go to the pane that runs the
+    /// session before the old one closes.
+    #[test]
+    fn a_hand_off_moves_the_isolated_edit_context() {
+        use crate::agent_worktree::isolated_edit::IsolatedEditContext;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("s.json")).unwrap();
+        let terminals = Arc::new(crate::terminal::TerminalManager::new());
+        let pane = |id: &str| {
+            let pane = Arc::new(crate::terminal::session::tests::make_test_session(
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            ));
+            pane.set_alive_for_test(false);
+            terminals.insert_for_test(id, Arc::clone(&pane));
+            pane
+        };
+        let (old, new) = (pane("old"), pane("new"));
+        old.set_isolated_edit_ctx(IsolatedEditContext::for_test(Vec::new(), Vec::new()));
+        // A pane that is gone takes nothing.
+        terminals.move_isolated_edit_ctx("old", "gone");
+        hand_off(&store, &ManagerPanes(Arc::clone(&terminals)), "old", "new");
+        assert!(terminals.get("old").is_none(), "the old pane closed");
+        assert!(new.take_isolated_edit_ctx().is_some());
+    }
+
     /// A fake resume seam over a REAL lifecycle store: each spawn re-keys the
     /// row onto a new terminal under the destination account, as the pinned
     /// capture hint does; each pane's verdict is scripted.
@@ -1317,6 +1349,7 @@ mod tests {
             self.closed.lock().unwrap().push(terminal_id.to_string());
             Ok(())
         }
+        fn move_isolated_edit_ctx(&self, _from: &str, _to: &str) {}
         fn alive(&self, terminal_id: &str) -> bool {
             !self.gone.lock().unwrap().iter().any(|g| g == terminal_id)
                 && !self.closed.lock().unwrap().iter().any(|c| c == terminal_id)

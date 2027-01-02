@@ -1468,11 +1468,18 @@ pub fn runner_restart_report_on_close(
 /// reported it or the process that bound it owned it. See
 /// [`SessionLifecycleStore::release_gate_identity`].
 fn gate_outcome_is_owned(rec: &TerminalSessionRecord, current_boot_ms: i64) -> bool {
-    if rec.gate_id.is_none() {
-        return false;
-    }
-    rec.gate_bound_boot_ms.is_some_and(|b| b >= current_boot_ms)
-        || runner_restart_unreported_report(rec, current_boot_ms).is_some()
+    gate_bound_by_this_process(rec, current_boot_ms)
+        || (rec.gate_id.is_some()
+            && runner_restart_unreported_report(rec, current_boot_ms).is_some())
+}
+
+/// Whether the process that booted at `current_boot_ms` bound the gate `rec`
+/// carries. A missing stamp is not this process's.
+pub(crate) fn gate_bound_by_this_process(
+    rec: &TerminalSessionRecord,
+    current_boot_ms: i64,
+) -> bool {
+    rec.gate_id.is_some() && rec.gate_bound_boot_ms.is_some_and(|b| b >= current_boot_ms)
 }
 
 /// The PANE a session record is bound to — the fields that belong to the

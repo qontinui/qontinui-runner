@@ -84,6 +84,13 @@ use crate::capability_manifest::{self, ProvisionReport};
 /// `launch_effort` / `launch_settings`) and how this runner applies it — plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
 mod launch_frame;
+// A crashed gate continuation's registration while the runner resumes it (plan
+// `2027-01-02-a-crashed-gate-continuation-is-resumed-in-place-instead-of-dropped`).
+mod crash_resume;
+pub(crate) use crash_resume::{
+    continuation_ended_on_purpose, continuation_gate, lift_for_crash_resume, pane_exit_code,
+    CrashHandoff,
+};
 mod pending_launches;
 // coord's spawn precedence on pulled rows, and the pass's merge by it (plan
 // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` Phase 4).
@@ -6029,9 +6036,9 @@ pub(crate) fn notify_continuation_holder_finished(terminal_id: &str, finished_at
     );
 }
 
-/// Whether `terminal_id` hosts a registered gate continuation. Its crash is
-/// coord's to re-deliver ([`notify_continuation_terminal_exit`] reports it), so
-/// the runner's own crash resume stands down.
+/// Whether `terminal_id` hosts a registered gate continuation. A crash of one
+/// is resumed in place with its registration ([`lift_for_crash_resume`]), and
+/// reported to coord only when that fails.
 pub(crate) fn hosts_live_continuation(terminal_id: &str) -> bool {
     lock_recover(continuation_sessions(), "continuation_sessions")
         .live
@@ -6527,6 +6534,18 @@ pub(crate) struct CarriedContinuation {
     pub shell_hosted: bool,
 }
 
+impl From<ContinuationSession> for CarriedContinuation {
+    fn from(session: ContinuationSession) -> Self {
+        Self {
+            anchor_key: session.anchor_key,
+            work_identity: session.work_identity,
+            gate_id: session.gate_id,
+            consuming_device_id: session.consuming_device_id,
+            shell_hosted: session.shell_hosted,
+        }
+    }
+}
+
 /// Lift a continuation's registry entry off `terminal_id` WITHOUT treating the
 /// removal as an exit — and WITHOUT ever letting go of its anchor.
 ///
@@ -6564,18 +6583,7 @@ pub(crate) fn take_continuation_registration(
 ) -> Option<(CarriedContinuation, AnchorReservation)> {
     let lifted = lock_recover(continuation_sessions(), "continuation_sessions")
         .take_live_reserving_anchor(terminal_id);
-    lifted.map(|(session, reservation)| {
-        (
-            CarriedContinuation {
-                anchor_key: session.anchor_key,
-                work_identity: session.work_identity,
-                gate_id: session.gate_id,
-                consuming_device_id: session.consuming_device_id,
-                shell_hosted: session.shell_hosted,
-            },
-            reservation,
-        )
-    })
+    lifted.map(|(session, reservation)| (session.into(), reservation))
 }
 
 /// Re-pin a [`CarriedContinuation`] onto a terminal id — the new PTY after a
@@ -6765,7 +6773,9 @@ async fn continuation_backstop_poll_loop(device_id: uuid::Uuid) {
 }
 
 /// Liveness predicate for the continuation guard, backed by the process-global
-/// `TerminalManager`. Returns `terminal_id -> still running?`. When there is no
+/// `TerminalManager`. Returns `terminal_id -> still running?`, where a pane
+/// whose exit is still being settled counts as running
+/// ([`crash_resume::pane_counts_as_live`]). When there is no
 /// Tauri runtime / no managed `TerminalManager` (headless or unit-test context)
 /// every terminal id reads as NOT live — the registry is empty there anyway, so
 /// the guard is a no-op.
@@ -6780,7 +6790,12 @@ fn live_terminal_predicate() -> impl Fn(&str) -> bool {
         manager
             .as_ref()
             .and_then(|m| m.get(terminal_id))
-            .map(|sess| sess.is_alive())
+            .map(|sess| {
+                crash_resume::pane_counts_as_live(
+                    sess.is_alive(),
+                    sess.exit_snapshot().map(|(_, at)| at.elapsed()),
+                )
+            })
             .unwrap_or(false)
     }
 }
@@ -33356,6 +33371,42 @@ mod outcome_wiring_tests {
             client: reqwest::Client::new(),
             base,
         }
+    }
+
+    /// A crashed continuation that could not be resumed reaches coord as one
+    /// `work_unreported` that carries the ORIGINAL exit and its own episode.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unresumed_crash_is_posted_with_its_original_exit() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (base, script) = fake_coord::spawn().await;
+        let r = rig(base);
+        let gate = uuid::Uuid::new_v4();
+        script
+            .lock()
+            .await
+            .replies
+            .insert(gate, VecDeque::from([Reply::Drop]));
+        let unresumed = crash_resume::unresumed_for_test(gate, 137, SERVED_AT);
+        let owed = unresumed.gate.expect("a gate to report to");
+        post_continuation_outcome_via(
+            &door(&r),
+            owed.gate_id,
+            unresumed.consuming_device_id.expect("the claiming device"),
+            ContinuationOutcome::WorkUnreported,
+            Some(unresumed.detail),
+            None,
+            owed.dispatched_at,
+            true,
+        )
+        .await;
+        assert_eq!(script.lock().await.answered(gate).len(), 1, "posted once");
+        // The dropped post stays queued, so its body can be read back.
+        let queued = pending_for(&r, gate);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["outcome"], json!("work_unreported"));
+        assert_eq!(queued[0]["dispatched_at"], json!(SERVED_AT));
+        let detail = queued[0]["detail"].as_str().unwrap();
+        assert!(detail.starts_with("exit=crashed code=137 "), "{detail}");
     }
 
     async fn post(rig: &Rig, gate: uuid::Uuid, outcome: ContinuationOutcome) -> OutcomeAck {

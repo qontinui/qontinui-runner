@@ -1358,6 +1358,20 @@ impl TerminalManager {
             .map(|session| session.page_id())
     }
 
+    /// Hand pane `from`'s isolated-edit context to `to`, where its session runs
+    /// now. Called before `from` closes: the close drops a context still parked
+    /// on it, which releases the worktree claims and removes the git credential
+    /// helper the session keeps working with. A no-op when either pane is gone
+    /// or `from` holds none.
+    pub(crate) fn move_isolated_edit_ctx(&self, from: &str, to: &str) {
+        let (Some(from), Some(to)) = (self.get(from), self.get(to)) else {
+            return;
+        };
+        if let Some(ctx) = from.take_isolated_edit_ctx() {
+            to.set_isolated_edit_ctx(ctx);
+        }
+    }
+
     /// Test seam: mark `id` as being built, as `create` does for the length
     /// of a spawn.
     #[cfg(test)]

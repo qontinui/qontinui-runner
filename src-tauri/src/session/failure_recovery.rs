@@ -27,7 +27,7 @@
 //! | `migrate_account` | `terminal::account_migration::handle_usage_limit_hint` — its usage probe confirms (Hint → Confirmed) or refutes (clears) the failure before anything moves; a stop that cannot move now is parked (`wait_until_reset`) and re-entered at its reset | the in-place restart on a rotated account ([`StructuredRestart`]) |
 //! | `backoff_then_retry` | none: the CLI's TUI owns its own retry, and the runner holds the account (no rotation) | in-place restart on the SAME account after [`backoff_delay`] |
 //! | `handoff_new_session` | `terminal::context_watcher`'s trigger (its flag, threshold and once-per-session debounce apply) | none: the lane has no handoff machinery, so the failure is stated as manual |
-//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, once a failure is recorded: a child that exits with stderr the classifier does not recognise and no typed failure before it records none, and is not restarted |
+//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only; a gate continuation keeps its registration, [`start_crash_resume`]) | in-place restart on the same account, once a failure is recorded: a child that exits with stderr the classifier does not recognise and no typed failure before it records none, and is not restarted |
 //! | `never` (and the two unproduced policies) | none | none |
 //!
 //! Every automatic restart is bounded per session over a rolling window:
@@ -741,13 +741,12 @@ fn plan_for_with(
                 if record.finished_at.is_some() {
                     return Plan::Declined(SESSION_HAD_FINISHED.into());
                 }
-                // Coord re-delivers a crashed gate continuation: its exit hook
-                // reports it, right after this. A second runner of the same
-                // work could not even answer the gate.
-                if crate::agent_runtime::hosts_live_continuation(terminal_id) {
-                    return Plan::Declined(
-                        "it is a gate continuation, which coord delivers again".into(),
-                    );
+                if let Some(why) = continuation_not_to_resume(
+                    terminal_id,
+                    record,
+                    crate::agent_runtime::pane_exit_code(terminal_id),
+                ) {
+                    return Plan::Declined(why.into());
                 }
                 if crate::drain::is_draining() {
                     return Plan::Declined("the runner is draining".into());
@@ -800,6 +799,113 @@ fn plan_for_with(
     }
 }
 
+/// Why the gate continuation on `terminal_id`, which exited with `code`, is not
+/// resumed, or `None` when it is (or the pane is an ordinary one).
+fn continuation_not_to_resume(
+    terminal_id: &str,
+    record: &TerminalSessionRecord,
+    code: Option<i32>,
+) -> Option<&'static str> {
+    if crate::agent_runtime::hosts_live_continuation(terminal_id) {
+        // Its exit hook reports the end, right after this.
+        return crate::agent_runtime::continuation_ended_on_purpose(terminal_id, code)
+            .then_some(CONTINUATION_ENDED_ON_PURPOSE);
+    }
+    // A gate this process bound, on a pane it no longer registers: the
+    // dispatch that is still starting the session, or a move that holds the
+    // registration, answers the gate. A second run would answer it twice.
+    crate::session::session_lifecycle_store::gate_bound_by_this_process(
+        record,
+        crate::session::tracking_health::primary_boot_unix_millis_or_init(),
+    )
+    .then_some("its gate's outcome belongs to the dispatch or the move that holds it")
+}
+
+const CONTINUATION_ENDED_ON_PURPOSE: &str = "the continuation was ended on purpose";
+
+/// The exited session's resume, as one task.
+type ResumeTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Resume `record`'s exited session through `spawn`, on behalf of its gate when
+/// it is a continuation.
+///
+/// The registration is lifted HERE, before the task exists: this runs on the
+/// PTY waiter's thread, whose exit hook comes next and would otherwise report
+/// the crash, and coord accepts one such report per dispatch.
+fn start_crash_resume(
+    terminal_id: String,
+    failure_id: String,
+    record: Box<TerminalSessionRecord>,
+    spawn: impl FnOnce(ResumeTask),
+) {
+    let continuation = crate::agent_runtime::lift_for_crash_resume(&terminal_id);
+    spawn(Box::pin(async move {
+        let sink = TauriFailureSink;
+        let gate_identity = continuation.as_ref().and_then(|c| c.gate_identity());
+        match resume_in_place(&record, gate_identity).await {
+            Ok(new_terminal_id) => {
+                // First, and with no await before it: until then an exit of the
+                // new pane has no registration to report.
+                let prompt = resumed_prompt(continuation.as_ref());
+                if let Some(continuation) = continuation {
+                    continuation.moved_to(&new_terminal_id);
+                }
+                info!(
+                    terminal_id,
+                    new_terminal_id,
+                    "exited session respawned under the same id — its failure moves to the new pane until the session confirms"
+                );
+                hand_over(&sink, &terminal_id, &new_terminal_id);
+                if let Some(prompt) = prompt {
+                    prompt_resumed_continuation(&new_terminal_id, prompt).await;
+                }
+            }
+            Err(why) => {
+                if let Some(continuation) = continuation {
+                    continuation.report_unresumed();
+                }
+                declined(&sink, &terminal_id, &failure_id, &why);
+            }
+        }
+    }));
+}
+
+/// The message a resumed continuation gets. Nobody is at its pane, so without
+/// one it would sit at its prompt.
+const CONTINUATION_RESUMED_PROMPT: &str = "The qontinui runner sent this message, not a person. \
+Your claude process crashed and the runner resumed this session. Continue the work you were \
+started for from where it stopped; check what the crash interrupted before you repeat it. If you \
+were started for a gate (QONTINUI_GATE_ID is set), you must still report its outcome when you are \
+done. If the work is finished and its outcome is already reported, there is nothing more to do.";
+
+/// What to type into a resumed session: a continuation is told to go on, an
+/// ordinary pane is left to its operator.
+fn resumed_prompt(
+    continuation: Option<&crate::agent_runtime::CrashHandoff>,
+) -> Option<&'static str> {
+    continuation.map(|_| CONTINUATION_RESUMED_PROMPT)
+}
+
+async fn prompt_resumed_continuation(terminal_id: &str, prompt: &str) {
+    use crate::terminal::account_migration::{prompt_when_idle, IdlePromptOutcome, IdleWait};
+    match prompt_when_idle(
+        terminal_id,
+        prompt,
+        "crash-resumed continuation",
+        IdleWait::NUDGE,
+    )
+    .await
+    {
+        IdlePromptOutcome::Submitted | IdlePromptOutcome::AlreadyBusy => {}
+        outcome => warn!(
+            terminal_id,
+            gate = ?crate::agent_runtime::continuation_gate(terminal_id),
+            ?outcome,
+            "a crash-resumed continuation was not told to go on — it waits at its prompt"
+        ),
+    }
+}
+
 fn carry_out(
     sink: &dyn FailureNoticeSink,
     target: RecoveryTarget,
@@ -832,20 +938,8 @@ fn carry_out(
             }
         }
         (RecoveryTarget::Pty { terminal_id, .. }, Plan::PtyResume(record)) => {
-            let id = failure.id.clone();
-            tauri::async_runtime::spawn(async move {
-                let sink = TauriFailureSink;
-                match resume_in_place(&record).await {
-                    Ok(new_terminal_id) => {
-                        info!(
-                            terminal_id,
-                            new_terminal_id,
-                            "exited session respawned under the same id — its failure moves to the new pane until the session confirms"
-                        );
-                        hand_over(&sink, &terminal_id, &new_terminal_id);
-                    }
-                    Err(why) => declined(&sink, &terminal_id, &id, &why),
-                }
+            start_crash_resume(terminal_id, failure.id.clone(), record, |resume| {
+                tauri::async_runtime::spawn(resume);
             });
         }
         (RecoveryTarget::Pty { terminal_id, .. }, Plan::PtyHoldAccount) => info!(
@@ -1432,12 +1526,16 @@ const RESUME_WAIT_RECHECK: Duration = Duration::from_secs(5);
 /// the PTY — a burst of dying panes must not come back as a burst — and the
 /// new pane is PROVEN alive before the dead one is retired. [`plan_for`] has
 /// already checked [`resume_in_place_supported`] and the resume cap.
+/// `gate_identity` is the gate the session answers, when it is a continuation.
 ///
 /// It WAITS for its turn, because no later tick would retry it, but holds
 /// nothing while it does: each pass reads the drain, then asks the gate once,
 /// so a drain that arms during the wait stops it, and the session is claimed
 /// only when the PTY may open, so the resume door is not refused meanwhile.
-async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, String> {
+async fn resume_in_place(
+    record: &TerminalSessionRecord,
+    gate_identity: Option<crate::commands::terminal::GateIdentity>,
+) -> Result<String, String> {
     use crate::terminal::respawn_liveness::RespawnOutcome;
     use tauri::Manager;
 
@@ -1551,6 +1649,7 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
         session_registry,
         store: store.clone(),
         record,
+        gate_identity,
         current: None,
     };
     let outcome = crate::terminal::respawn_liveness::confirm_respawn(
@@ -1564,6 +1663,7 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
         released.refund();
     }
     let new_terminal_id = resumed_terminal(outcome)?;
+    terminal_manager.move_isolated_edit_ctx(&record.terminal_id, &new_terminal_id);
     // Run ledger: a crashed session resumed in place. Its closed record
     // re-opens on the new terminal, so this is its next run (`run_seq + 1`).
     crate::session::run_record_emitter::stamp_spawn_facts(
@@ -1638,6 +1738,8 @@ struct CrashResume<'a> {
     session_registry: Arc<crate::session::SessionRegistry>,
     store: Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>,
     record: &'a TerminalSessionRecord,
+    /// The gate the session answers; `None` for an ordinary pane.
+    gate_identity: Option<crate::commands::terminal::GateIdentity>,
     /// The pane under proof.
     current: Option<String>,
 }
@@ -1764,8 +1866,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for CrashResume<'_> {
                 // The source already exited, so this is something genuinely
                 // new on the box: the resource gate may refuse it.
                 resource_override: false,
-                // Never a continuation's pane (`plan_for` declines those).
-                gate_identity: None,
+                gate_identity: self.gate_identity,
                 origin: CRASH_RESUME_ORIGIN,
                 policy_tenant,
             },
@@ -2909,9 +3010,9 @@ mod tests {
         ));
     }
 
-    /// A crash resume stands down for a gate continuation, which coord
-    /// re-delivers. A session another mover holds is still planned — the resume
-    /// waits for that mover — so its crash is never dropped.
+    /// A session another mover holds is still planned — the resume waits for
+    /// that mover — so its crash is never dropped. A crashed gate continuation
+    /// is resumed like any pane, unless its gate belongs to someone else.
     #[test]
     fn a_crash_resume_stands_down_for_another_owner_of_the_session() {
         use crate::session::session_lifecycle_store::SessionLifecycleStore;
@@ -2947,22 +3048,55 @@ mod tests {
         };
         let now = Instant::now();
 
+        let _registry = crate::agent_runtime::CONTINUATION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let claim =
             super::super::in_flight::SessionInFlight::claim(&sid, "account-migration").unwrap();
         assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));
         drop(claim);
 
+        let bound_here = |boot_ms: i64| {
+            let mut r = store.get(&sid).unwrap();
+            r.gate_id = Some(uuid::Uuid::new_v4().to_string());
+            r.gate_bound_boot_ms = Some(boot_ms);
+            r
+        };
+        let this_boot = crate::session::tracking_health::primary_boot_unix_millis_or_init();
+        let here = bound_here(this_boot);
         crate::agent_runtime::register_restored_continuation(
             term.clone(),
             uuid::Uuid::new_v4(),
             None,
         );
-        assert!(matches!(
-            plan_for(&target, &f, now),
-            Plan::Declined(why) if why.contains("continuation")
-        ));
-        crate::agent_runtime::deregister_continuation_for_test(&term);
+        assert_eq!(continuation_not_to_resume(&term, &here, Some(1)), None);
+        assert_eq!(continuation_not_to_resume(&term, &here, None), None);
+        assert_eq!(
+            continuation_not_to_resume(&term, &here, Some(130)),
+            Some(CONTINUATION_ENDED_ON_PURPOSE)
+        );
+        assert!(
+            crate::agent_runtime::hosts_live_continuation(&term),
+            "a declined one stays registered for its exit hook"
+        );
         assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));
+        crate::agent_runtime::deregister_continuation_for_test(&term);
+
+        // This process bound the gate and no longer registers the pane: the
+        // dispatch or the move that holds it answers.
+        let unregistered = RecoveryTarget::Pty {
+            terminal_id: term.clone(),
+            record: Some(Box::new(here)),
+        };
+        assert!(matches!(
+            plan_for(&unregistered, &f, now),
+            Plan::Declined(why) if why.contains("the move that holds it")
+        ));
+        // An earlier process's binding is nobody's now.
+        assert_eq!(
+            continuation_not_to_resume(&term, &bound_here(this_boot - 1), Some(1)),
+            None
+        );
 
         // One that had finished is not announced as coming back.
         store.set_finished(&sid, true, None).unwrap();
@@ -2974,6 +3108,59 @@ mod tests {
             plan_for(&finished, &f, now),
             Plan::Declined(why) if why == SESSION_HAD_FINISHED
         ));
+    }
+
+    /// The registration leaves the dead pane BEFORE the resume task runs at
+    /// all: the exit hook, which comes next on the same thread, must find
+    /// nothing. An ordinary pane has nothing to lift.
+    #[test]
+    fn a_continuation_is_lifted_before_its_resume_task_runs() {
+        let _registry = crate::agent_runtime::CONTINUATION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("s.json"),
+        )
+        .unwrap();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let term = format!("term-{sid}");
+        let record = open_claude_row(&store, &sid, &term);
+        crate::agent_runtime::register_restored_continuation(
+            term.clone(),
+            uuid::Uuid::new_v4(),
+            None,
+        );
+        assert!(crate::agent_runtime::hosts_live_continuation(&term));
+        let mut unpolled = None;
+        start_crash_resume(term.clone(), "f".into(), Box::new(record), |task| {
+            unpolled = Some(task);
+        });
+        assert!(unpolled.is_some());
+        assert!(!crate::agent_runtime::hosts_live_continuation(&term));
+    }
+
+    /// Only a continuation is told to go on, and the text says who sent it and
+    /// that the outcome is still owed.
+    #[test]
+    fn only_a_resumed_continuation_is_prompted() {
+        let _registry = crate::agent_runtime::CONTINUATION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(resumed_prompt(None), None);
+        let term = format!("term-{}", uuid::Uuid::new_v4());
+        let (gate, device) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        crate::agent_runtime::register_restored_continuation(term.clone(), gate, Some(device));
+        let handoff = crate::agent_runtime::lift_for_crash_resume(&term).unwrap();
+        let text = resumed_prompt(Some(&handoff)).unwrap();
+        assert!(text.contains("runner sent this message"), "{text}");
+        assert!(text.contains("report its outcome"), "{text}");
+        assert!(
+            !text.contains('\n'),
+            "one line: a newline would submit early"
+        );
+        let id = handoff.gate_identity().unwrap();
+        assert_eq!((id.gate_id, id.consuming_device_id), (gate, device));
     }
 
     fn open_claude_row(
