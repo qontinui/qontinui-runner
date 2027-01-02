@@ -9,3 +9,4 @@
 2027-01-02T02:43:44Z	open	3						15ec7e014fafa577a8e488405be07ca62638df8c	base=main
 2027-01-02T02:54:14Z	acquire	3	2027-01-02-account-move-makes-a-stopped-subagent-block-the-finish					15ec7e014fafa577a8e488405be07ca62638df8c	session=a707207b-c721-4a63-986d-1af95abddc15 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d43e-2aa2-7732-9336-9816650cc413/qontinui-runner
 2027-01-02T11:18:58Z	release	3	2027-01-02-account-move-makes-a-stopped-subagent-block-the-finish	15ec7e014fafa577a8e488405be07ca62638df8c	43263d5e43166a7bc827dbede42ab346eb5854fc	review-arm:a707207b-c721-4a63-986d-1af95abddc15@43263d5e43166a7bc827dbede42ab346eb5854fc	# pass 95	43263d5e43166a7bc827dbede42ab346eb5854fc	commits=2
+2027-01-02T11:30:59Z	gates	3							close_gate=12cd40c6-16a7-4bd4-b3a3-6dfb4839d92c backstop_gate=766fe013-9609-415c-9f0d-57f61e7625bd pr_gate=none
