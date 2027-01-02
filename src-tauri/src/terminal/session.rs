@@ -4868,7 +4868,19 @@ impl TerminalSession {
         message: &str,
         caller: PtyWriteCaller,
     ) -> Result<SubmitPayload, String> {
-        let report = self.paste_prompt(message, caller.clone(), PromptOp::Submit)?;
+        self.submit_prompt_if(message, caller, || Ok(()))
+    }
+
+    /// [`Self::submit_prompt`], unless `check` refuses. It is asked once the text
+    /// typed before the prompt is read, right before the prompt is written: that
+    /// text can change what runs in the terminal.
+    fn submit_prompt_if(
+        &self,
+        message: &str,
+        caller: PtyWriteCaller,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<SubmitPayload, String> {
+        let report = self.paste_prompt(message, caller.clone(), PromptOp::Submit, check)?;
 
         // Sleep so Claude Code's readline can fully process the paste
         // sequence BEFORE the submit byte arrives. Without this, the
@@ -4911,7 +4923,19 @@ impl TerminalSession {
         message: String,
         caller: PtyWriteCaller,
     ) -> Result<SubmitPayload, String> {
-        tokio::task::spawn_blocking(move || self.submit_prompt(&message, caller))
+        self.submit_prompt_async_if(message, caller, || Ok(()))
+            .await
+    }
+
+    /// [`Self::submit_prompt_async`], unless `check` refuses, which runs on a
+    /// thread that may block. See [`Self::submit_prompt_if`].
+    pub async fn submit_prompt_async_if(
+        self: Arc<Self>,
+        message: String,
+        caller: PtyWriteCaller,
+        check: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<SubmitPayload, String> {
+        tokio::task::spawn_blocking(move || self.submit_prompt_if(&message, caller, check))
             .await
             .map_err(|e| format!("{PROMPT_PARTIALLY_WRITTEN}: the write broke off: {e}"))?
     }
@@ -4932,7 +4956,7 @@ impl TerminalSession {
         message: &str,
         caller: PtyWriteCaller,
     ) -> Result<SubmitPayload, String> {
-        let report = self.paste_prompt(message, caller, PromptOp::Insert)?;
+        let report = self.paste_prompt(message, caller, PromptOp::Insert, || Ok(()))?;
         Ok(insert_payload_of(&report))
     }
 
@@ -4945,6 +4969,7 @@ impl TerminalSession {
         message: &str,
         caller: PtyWriteCaller,
         op: PromptOp,
+        check: impl FnOnce() -> Result<(), String>,
     ) -> Result<SanitizeReport, String> {
         // What was typed first stands first. Nothing of the prompt is written yet.
         if !self.flush_typed(TYPED_BEFORE_PROMPT) {
@@ -4954,6 +4979,7 @@ impl TerminalSession {
                 self.id
             ));
         }
+        check()?;
 
         // Same LIVENESS GATE as `write`. `submit_prompt` takes the writer lock
         // directly rather than routing through `write`, so it does NOT inherit
@@ -6778,6 +6804,12 @@ impl TerminalSession {
     #[cfg(test)]
     pub(crate) fn set_child_pid_for_test(&mut self, pid: Option<u32>) {
         self.child_pid = pid;
+    }
+
+    /// Test seam: give a fixture session this input.
+    #[cfg(test)]
+    pub(crate) fn set_writer_for_test(&mut self, writer: Box<dyn Write + Send>) {
+        self.writer = Arc::new(Mutex::new(writer));
     }
 
     /// Test seam: put a fixture session on `io`, alive, as a spawn would.

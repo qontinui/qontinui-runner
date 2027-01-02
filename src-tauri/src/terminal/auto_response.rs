@@ -557,8 +557,18 @@ mod scheduler {
         let caller = crate::terminal::session::PtyWriteCaller::AutoResponse {
             rule_id: rid.to_string(),
         };
+        // Text typed before it goes first, and can end the program.
+        let still_runs = {
+            let (tm, tid, child_pid) = (Arc::clone(tm), tid.to_string(), session.child_pid());
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                runtime
+                    .block_on(ai_program_runs(&tm, &tid, child_pid))
+                    .map_err(str::to_string)
+            }
+        };
         if let Err(e) = session
-            .submit_prompt_async(prompt.to_string(), caller)
+            .submit_prompt_async_if(prompt.to_string(), caller, still_runs)
             .await
         {
             warn!(
@@ -1084,20 +1094,15 @@ mod tests {
         (submitted, typed)
     }
 
+    /// A program that runs until this is dropped.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_rule_types_only_where_an_ai_program_runs() {
-        struct Program(std::process::Child);
-        impl Drop for Program {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        // A script goes by its own name, and waits here until its input ends.
-        let run = |name: &str| {
-            let program = dir.path().join(name);
+    struct Program(std::process::Child);
+
+    #[cfg(unix)]
+    impl Program {
+        /// A script goes by its own name, and waits here until its input ends.
+        fn run(dir: &std::path::Path, name: &str) -> Self {
+            let program = dir.join(name);
             crate::canonical_corpus::test_support::executable_script(
                 &program,
                 "#!/bin/sh\nread line\n",
@@ -1105,8 +1110,84 @@ mod tests {
             let child = std::process::Command::new(&program)
                 .stdin(std::process::Stdio::piped())
                 .spawn();
-            Program(child.unwrap())
-        };
+            Self(child.unwrap())
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Program {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The input of a program that reads once it is told to, and ends with that.
+    #[cfg(unix)]
+    struct EndsOnInput {
+        reads: std::sync::mpsc::Receiver<()>,
+        program: Option<Program>,
+        got: Arc<Mutex<Vec<u8>>>,
+    }
+
+    #[cfg(unix)]
+    impl std::io::Write for EndsOnInput {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if let Some(program) = self.program.take() {
+                let _ = self.reads.recv();
+                drop(program);
+            }
+            self.got.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A person typed `/exit` and the program has not read it yet. The shell
+    /// behind it must not get the rule's text.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_types_nothing_once_typed_text_has_ended_the_program() {
+        use crate::terminal::session::PtyWriteCaller;
+        let dir = tempfile::tempdir().unwrap();
+        let program = Program::run(dir.path(), "claude");
+        let pid = program.0.id();
+        let (read, reads) = std::sync::mpsc::channel();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let mut session = crate::terminal::session::tests::make_test_session(Arc::default());
+        session.set_alive_for_test(true);
+        session.set_child_pid_for_test(Some(pid));
+        session.set_writer_for_test(Box::new(EndsOnInput {
+            reads,
+            program: Some(program),
+            got: Arc::clone(&got),
+        }));
+        let session = Arc::new(session);
+        let tm = Arc::new(crate::terminal::TerminalManager::new());
+        tm.insert_for_test("t", Arc::clone(&session));
+        session
+            .type_input(b"/exit\r", PtyWriteCaller::TauriTerminalWrite)
+            .expect("accepted");
+        let submitted = tokio::spawn(async move {
+            scheduler::submit_to_ai_program(&tm, "t", "rule", "go on").await
+        });
+        // By now it has found the program, and waits for the typed text.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!submitted.is_finished(), "it waits");
+        read.send(()).unwrap();
+        assert!(!submitted.await.unwrap());
+        assert_eq!(*got.lock().unwrap(), b"/exit\r");
+        session.set_alive_for_test(false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_types_only_where_an_ai_program_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &str| Program::run(dir.path(), name);
         let shell = run("fish");
         assert_eq!(
             rule_typed_into(Some(shell.0.id())).await,
