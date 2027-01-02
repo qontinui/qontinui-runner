@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/headless-output-switches
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-02T03:28:03Z	open	1						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main
+2027-01-02T03:44:29Z	acquire	1	2026-12-06-onboarding-audits-never-deliver-a-profile-coord-records					8a3624ab43af74175cc72e8ad9592221c30e7056	session=597dc997-4a61-4bc4-8955-39d8b3da60ab device=190c61b8 worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d205-0de8-74b3-8a39-dffb61727f24/qontinui-runner
