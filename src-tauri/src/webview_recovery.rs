@@ -80,7 +80,7 @@ pub const RECOVERY_BACKOFF_BASE_MS: u64 = 5_000;
 /// Ceiling on the exponential backoff.
 pub const RECOVERY_BACKOFF_MAX_MS: u64 = 60_000;
 
-/// A webview that ran this long since the last recovery attempt is a **fresh
+/// A webview that ran this long since the last recovery attempt ENDED is a **fresh
 /// incident**, not a spin — the attempt counter (and the terminal `exhausted`
 /// state) reset. Without this a runner that recovers successfully at 09:00 and
 /// crashes again unrelated at 23:00 would inherit the morning's spent budget.
@@ -220,8 +220,9 @@ const RUNG_PONG_POLL_MS: u64 = 250;
 ///
 /// `recovery_wedge_threshold_cannot_drift_from_the_ladder` pins both ends: it
 /// must exceed every bounded cost above, and it must stay strictly under
-/// [`RECOVERY_ATTEMPT_RESET_MS`] — otherwise the loop guard would declare a
-/// fresh incident before the wedge it is sitting inside was ever reported.
+/// [`RECOVERY_ATTEMPT_RESET_MS`], so that a wedge is reported before anything
+/// calls its incident old. (The loop guard itself cannot: it counts that time
+/// from the end of the attempt, and a run that hangs has not ended.)
 pub const RECOVERY_WEDGE_AFTER_MS: u64 = RECOVERY_BACKOFF_MAX_MS
     + WINDOW_LABEL_RELEASE_TIMEOUT_MS
     + RECREATE_PONG_DEADLINE_MS
@@ -877,7 +878,13 @@ pub enum GuardDecision {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoopGuard {
     attempts: u32,
+    /// When the last attempt began. The backoff counts from here.
     last_attempt_ms: u64,
+    /// When the last attempt ended; 0 before the first end. The quiet time
+    /// counts from here, or a run that hangs longer than
+    /// [`RECOVERY_ATTEMPT_RESET_MS`] would start the next one from zero, and the
+    /// budget would never be spent.
+    last_ended_ms: u64,
     exhausted: bool,
 }
 
@@ -886,6 +893,7 @@ impl LoopGuard {
         Self {
             attempts: 0,
             last_attempt_ms: 0,
+            last_ended_ms: 0,
             exhausted: false,
         }
     }
@@ -900,12 +908,22 @@ impl LoopGuard {
         self.exhausted
     }
 
+    /// The attempt that the last [`Self::decide`] allowed is over, however it
+    /// went. [`AttemptGuard`] says so.
+    pub fn attempt_ended(&mut self, now_ms: u64) {
+        self.last_ended_ms = now_ms;
+    }
+
     /// Decide **and record** the next attempt. Mutating by design: a decision
     /// that is not recorded is a decision that can be taken twice in parallel.
+    ///
+    /// Never asked while an attempt is still running: the caller holds
+    /// [`RECOVERY_LATCH`] from here to the end of the attempt.
     pub fn decide(&mut self, now_ms: u64) -> GuardDecision {
-        // A long-quiet gap means the last incident is over; start fresh.
-        if self.last_attempt_ms > 0
-            && now_ms.saturating_sub(self.last_attempt_ms) >= RECOVERY_ATTEMPT_RESET_MS
+        // A long-quiet gap means the last incident is over; start fresh. The
+        // later of the two: an attempt may have begun and never said it ended.
+        let last_active_ms = self.last_attempt_ms.max(self.last_ended_ms);
+        if last_active_ms > 0 && now_ms.saturating_sub(last_active_ms) >= RECOVERY_ATTEMPT_RESET_MS
         {
             *self = Self::new();
         }
@@ -937,6 +955,19 @@ impl LoopGuard {
 }
 
 static LOOP_GUARD: Mutex<LoopGuard> = Mutex::new(LoopGuard::new());
+
+/// Tells a [`LoopGuard`] that the attempt it allowed has ended, on every way
+/// out of the run, including a panic or a dropped future.
+struct AttemptGuard<'a>(&'a Mutex<LoopGuard>);
+
+impl Drop for AttemptGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .attempt_ended(now_ms());
+    }
+}
 
 // ───────────────────── in-flight latches, with an age ────────────────────
 
@@ -2006,16 +2037,18 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
                 attempts: MAX_RECOVERY_ATTEMPTS,
             };
         }
-        GuardDecision::Backoff { attempt, wait_ms } => {
-            info!(
-                reason = reason.as_str(),
-                attempt, wait_ms, "UI recovery backing off before the next attempt"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
-            attempt
-        }
-        GuardDecision::Proceed { attempt } => attempt,
+        GuardDecision::Backoff { attempt, .. } | GuardDecision::Proceed { attempt } => attempt,
     };
+    // Declared after the latch's guard, so dropped before it: nobody can ask
+    // for the next attempt before this one's end is recorded.
+    let _attempt = AttemptGuard(&LOOP_GUARD);
+    if let GuardDecision::Backoff { wait_ms, .. } = decision {
+        info!(
+            reason = reason.as_str(),
+            attempt, wait_ms, "UI recovery backing off before the next attempt"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    }
 
     // Unreachable as `None` — gate 3 above already returned for those reasons —
     // but matched exhaustively rather than assumed.
@@ -5063,6 +5096,75 @@ mod tests {
         assert!(!g.is_exhausted());
     }
 
+    /// A run that hangs for longer than the quiet window is the same incident.
+    /// Measured from its start, every such run was the first one, and "three
+    /// attempts, then stop" never applied.
+    #[test]
+    fn an_attempt_that_ended_a_minute_ago_counts_however_long_it_ran() {
+        const MINUTE: u64 = 60_000;
+        const { assert!(11 * MINUTE > RECOVERY_ATTEMPT_RESET_MS) };
+        let mut g = LoopGuard::new();
+        let mut now = T0;
+        for attempt in 0..MAX_RECOVERY_ATTEMPTS {
+            assert_eq!(g.decide(now), GuardDecision::Proceed { attempt });
+            // Began 11 minutes ago, ended 1 minute ago.
+            g.attempt_ended(now + 10 * MINUTE);
+            now += 11 * MINUTE;
+        }
+        assert_eq!(g.decide(now), GuardDecision::Exhausted);
+        // Quiet since the last end, not since the last question.
+        let ended = now - MINUTE;
+        assert_eq!(
+            g.decide(ended + RECOVERY_ATTEMPT_RESET_MS - 1),
+            GuardDecision::Exhausted
+        );
+        assert_eq!(
+            g.decide(ended + RECOVERY_ATTEMPT_RESET_MS),
+            GuardDecision::Proceed { attempt: 0 }
+        );
+    }
+
+    /// The end is recorded when the run is dropped halfway, and after a relaunch
+    /// has replaced the counter in the middle of the run it changes nothing.
+    #[tokio::test]
+    async fn an_attempt_dropped_halfway_has_ended() {
+        let guard = Mutex::new(LoopGuard::new());
+        guard.lock().expect("guard").decide(T0);
+        let run = async {
+            let _attempt = AttemptGuard(&guard);
+            std::future::pending::<()>().await;
+        };
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(10), run).await;
+        assert!(cut.is_err(), "the run was dropped, not finished");
+        let ended = guard.lock().expect("guard").last_ended_ms;
+        assert!(ended > T0, "the real clock is past T0: {ended}");
+
+        *guard.lock().expect("guard") = LoopGuard::new();
+        drop(AttemptGuard(&guard));
+        let mut fresh = guard.lock().expect("guard");
+        assert_eq!(
+            fresh.decide(now_ms()),
+            GuardDecision::Proceed { attempt: 0 }
+        );
+    }
+
+    /// An attempt is counted as ended only if it was allowed, and before the
+    /// latch lets the next one in.
+    #[test]
+    fn an_attempt_ends_before_the_latch_is_released() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = fn_body(SOURCE, "run_ui_recovery").expect("fn run_ui_recovery");
+        let at = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "{needle}");
+            body.find(needle).expect("counted")
+        };
+        let latch = at("let _guard = InProgressGuard;");
+        let refused = at("return RecoveryOutcome::Exhausted");
+        let attempt = at("let _attempt = AttemptGuard(&LOOP_GUARD);");
+        let backoff = at("tokio::time::sleep(");
+        assert!(latch < refused && refused < attempt && attempt < backoff);
+    }
+
     #[test]
     fn loop_guard_backoff_is_capped() {
         let mut g = LoopGuard::new();
@@ -5297,8 +5399,7 @@ mod tests {
             "the build allowance must stay derived from COLD_BUNDLE_BOOT_ALLOWANCE_MS"
         );
 
-        // The upper end: the loop guard must not declare a FRESH incident
-        // before the wedge inside it was ever reported.
+        // The upper end: a wedge is reported before its incident counts as old.
         assert!(
             RECOVERY_WEDGE_AFTER_MS < RECOVERY_ATTEMPT_RESET_MS,
             "wedge threshold {RECOVERY_WEDGE_AFTER_MS}ms must stay under the incident reset \
