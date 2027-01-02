@@ -88,9 +88,9 @@ impl CompensationManager {
     /// Execute compensations based on the given rollback policy.
     ///
     /// Claims each action via PG `UPDATE .. WHERE NOT executed RETURNING id`
-    /// before running it; if the claim returns no rows another run already
-    /// executed that action (crash-resume idempotency guarantee — important
-    /// because e.g. PID reuse on Windows would make re-killing a real bug).
+    /// before running it; if the claim returns no rows the action was executed
+    /// before (important because e.g. PID reuse on Windows would make re-killing
+    /// a real bug).
     ///
     /// Individual compensation failures do NOT short-circuit the loop — this
     /// matches the behavior of the free-function `execute_all_compensations`.
@@ -214,49 +214,6 @@ impl CompensationManager {
         );
 
         results
-    }
-
-    /// Rehydrate the in-memory stack from unexecuted PG rows for crash
-    /// recovery. Overwrites current in-memory state — intended to be called
-    /// only during startup-resume (no live run should have in-flight actions).
-    ///
-    /// Phase 1 has no caller for this method; the startup-resume integration
-    /// is deferred (see plan §1.3 option (a)). The method must exist and must
-    /// work — a later session will wire the call site.
-    pub async fn load_pending(&self, execution_id: &str) -> Result<(), String> {
-        let rows = self
-            .pg_db
-            .load_pending_compensation_actions(execution_id)
-            .await?;
-
-        let mut new_stack: Vec<CompensationAction> = Vec::with_capacity(rows.len());
-        let mut new_map: HashMap<String, i64> = HashMap::with_capacity(rows.len());
-
-        for (row_id, action_json) in rows {
-            match serde_json::from_value::<CompensationAction>(action_json) {
-                Ok(action) => {
-                    new_map.insert(action.id.clone(), row_id);
-                    new_stack.push(action);
-                }
-                Err(e) => {
-                    warn!(
-                        "COMPENSATION: Failed to deserialize pending action row_id={}: {} — skipping",
-                        row_id, e
-                    );
-                }
-            }
-        }
-
-        {
-            let mut stack = self.stack.lock().await;
-            *stack = new_stack;
-        }
-        {
-            let mut id_map = self.id_map.lock().await;
-            *id_map = new_map;
-        }
-
-        Ok(())
     }
 
     /// Record a commit hash checkpoint after an agentic phase completes.
@@ -1255,142 +1212,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_persist_and_load_stack() {
-        // Verifies §1.3 persistence + rehydrate semantics:
-        // push N actions through manager A, instantiate manager B on the same
-        // PgDb, call `load_pending`, and confirm the in-memory stack matches.
-        let db = PgDb::new_blocking_for_test();
-        let execution_id = format!(
-            "test-persist-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        );
-
-        let mgr_a = CompensationManager::new(db.clone());
+    async fn test_execute_all_claims_the_recorded_rows() {
+        // Each pushed action has a row, in the order of the pushes, and
+        // `execute_all` runs them and leaves no row pending.
+        let db = PgDb::new_for_test().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = CompensationManager::new(db.clone());
+        let mut files = Vec::new();
         for i in 0..3u32 {
+            let file = dir.path().join(format!("{i}.txt"));
+            tokio::fs::write(&file, b"x").await.expect("write");
             let action = make_action(
-                &format!("persist-{}-{}", execution_id, i),
+                &format!("claim-{i}"),
                 "test",
                 CompensationType::FileCleanup {
-                    paths: vec![format!("/tmp/does-not-matter-{}.txt", i)],
+                    paths: vec![file.to_string_lossy().into_owned()],
                 },
             );
-            mgr_a
-                .push(&execution_id, action)
-                .await
-                .expect("push must succeed with PG");
+            mgr.push("run", action).await.expect("push with PG");
+            files.push(file);
         }
 
-        let mgr_b = CompensationManager::new(db.clone());
-        mgr_b
-            .load_pending(&execution_id)
-            .await
-            .expect("load_pending must succeed");
-
-        let stack_b = mgr_b.stack.lock().await;
-        assert_eq!(stack_b.len(), 3, "fresh manager should see 3 pending rows");
-        // action_index ordering (0,1,2) is preserved by load_pending.
-        assert!(stack_b[0].id.ends_with("-0"));
-        assert!(stack_b[1].id.ends_with("-1"));
-        assert!(stack_b[2].id.ends_with("-2"));
-    }
-
-    #[tokio::test]
-    async fn test_startup_compensation_load_and_execute() {
-        // Verifies the startup-resume auto-compensation flow (plan §1.3 option-b):
-        // 1. Create CompensationManager A, push 2 FileCleanup actions, don't execute.
-        // 2. Create a fresh CompensationManager B (simulating runner startup).
-        // 3. Call load_pending with the execution_id.
-        // 4. Call execute_all(&RollbackPolicy::Clean, &[]).
-        // 5. Verify both rows are now executed=TRUE in PG
-        //    (by confirming load_pending_compensation_actions returns an empty Vec).
-        let db = PgDb::new_blocking_for_test();
-        let execution_id = format!(
-            "test-startup-compensation-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        );
-
-        // Build two FileCleanup actions against real temp files so that
-        // execute_compensation has something to actually delete and will
-        // report success.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path_a = dir.path().join("startup-a.txt");
-        let path_b = dir.path().join("startup-b.txt");
-        tokio::fs::write(&path_a, b"alpha").await.expect("write a");
-        tokio::fs::write(&path_b, b"beta").await.expect("write b");
-
-        // --- Phase 1: push through manager A, simulating a live run ---
-        let mgr_a = CompensationManager::new(db.clone());
-        let action_a = make_action(
-            &format!("startup-{}-0", execution_id),
-            "test",
-            CompensationType::FileCleanup {
-                paths: vec![path_a.to_string_lossy().into_owned()],
-            },
-        );
-        let action_b = make_action(
-            &format!("startup-{}-1", execution_id),
-            "test",
-            CompensationType::FileCleanup {
-                paths: vec![path_b.to_string_lossy().into_owned()],
-            },
-        );
-        mgr_a
-            .push(&execution_id, action_a)
-            .await
-            .expect("push A must succeed with PG");
-        mgr_a
-            .push(&execution_id, action_b)
-            .await
-            .expect("push B must succeed with PG");
-
-        // Drop mgr_a so there's no doubt about which manager is executing.
-        drop(mgr_a);
-
-        // --- Phase 2: fresh manager simulating startup-resume ---
-        let mgr_b = CompensationManager::new(db.clone());
-
-        // Before load_pending: both files still exist, both rows still pending.
-        let pending_before = db
-            .load_pending_compensation_actions(&execution_id)
+        let pending = db
+            .load_pending_compensation_actions("run")
             .await
             .expect("query pending");
-        assert_eq!(
-            pending_before.len(),
-            2,
-            "two rows should be pending before startup compensation runs"
-        );
+        let ids: Vec<_> = pending
+            .iter()
+            .map(|(_, a)| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["claim-0", "claim-1", "claim-2"]);
 
-        // --- Phase 3: load_pending ---
-        mgr_b
-            .load_pending(&execution_id)
+        let results = mgr.execute_all(&RollbackPolicy::Clean, &[]).await;
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|r| r.success), "{results:?}");
+        assert!(files.iter().all(|f| !f.exists()));
+        assert!(db
+            .load_pending_compensation_actions("run")
             .await
-            .expect("load_pending must succeed");
-
-        // --- Phase 4: execute_all(Clean, &[]) — startup has no iteration context ---
-        let results = mgr_b.execute_all(&RollbackPolicy::Clean, &[]).await;
-        assert_eq!(results.len(), 2, "both actions should have been attempted");
-        assert!(
-            results.iter().all(|r| r.success),
-            "both FileCleanup actions should succeed: {:?}",
-            results
-        );
-
-        // --- Phase 5: verify both rows are now executed=TRUE in PG ---
-        // `load_pending_compensation_actions` filters on `NOT executed`, so
-        // if both rows were claimed and executed, it should return empty.
-        let pending_after = db
-            .load_pending_compensation_actions(&execution_id)
-            .await
-            .expect("query pending after");
-        assert!(
-            pending_after.is_empty(),
-            "no rows should remain pending after execute_all, got {} row(s)",
-            pending_after.len()
-        );
-
-        // And the files themselves should be gone.
-        assert!(!path_a.exists(), "startup-a.txt should have been deleted");
-        assert!(!path_b.exists(), "startup-b.txt should have been deleted");
+            .expect("query pending")
+            .is_empty());
     }
 
     #[tokio::test]

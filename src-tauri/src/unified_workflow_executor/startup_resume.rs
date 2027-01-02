@@ -9,13 +9,13 @@ use tauri::Manager;
 use tracing::{error, info, warn};
 
 use crate::config_storage::ConfigStorage;
+use crate::database::pg::PgDb;
 use crate::step_executor::extract_workflow_id_from_task_id;
 use crate::unified_workflows::UnifiedWorkflowExt;
 use crate::AppState;
 
-use super::compensation::CompensationManager;
 use super::loop_controller::LoopController;
-use super::types::{LoopResult, RollbackPolicy};
+use super::types::{CompensationAction, CompensationType, LoopResult};
 
 // ---------------------------------------------------------------------------
 // WorkflowResult
@@ -172,6 +172,32 @@ fn is_task_stale(task_run: &crate::database::TaskRun) -> bool {
     }
 }
 
+/// Where an interrupted run began, for its record: the folder, and the first
+/// commit it noted there, the one before the first AI step of its loop. Empty
+/// when it noted none, or when its notes could not be read.
+async fn where_the_run_began(pg_db: &PgDb, task_run_id: &str) -> String {
+    let steps = match pg_db.load_pending_compensation_actions(task_run_id).await {
+        Ok(steps) => steps,
+        Err(e) => {
+            warn!("Could not read where interrupted run {task_run_id} began: {e}");
+            return String::new();
+        }
+    };
+    steps
+        .into_iter()
+        .filter_map(|(_, step)| serde_json::from_value::<CompensationAction>(step).ok())
+        .find_map(|step| match step.action_type {
+            CompensationType::GitReset {
+                commit_hash,
+                repo_path,
+            } => Some(format!(
+                " [this restart undid nothing in {repo_path}; the first commit the run noted there is {commit_hash}]"
+            )),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 // ---------------------------------------------------------------------------
 // resume_interrupted_workflows
 // ---------------------------------------------------------------------------
@@ -324,63 +350,16 @@ pub async fn resume_interrupted_workflows(
             }
         }
 
-        // ── Startup auto-compensation ────────────────────────────────
-        //
-        // Per plan §1.3 option-b: if the crashed run left any unexecuted
-        // compensation rows in `runner.compensation_actions`, run them now —
-        // regardless of `auto_continue`. Compensation is cleanup (undoing
-        // side effects), not resumption, so it applies to ALL crashed runs.
-        //
-        // The presence of unexecuted rows is the signal that there was
-        // pending work. If `load_pending_compensation_actions` returns an
-        // empty Vec, the workflow was running cleanly when the runner
-        // restarted — skip this block entirely, no log noise.
-        let compensation_suffix: String = match app_state
-            .pg_db
-            .load_pending_compensation_actions(&task_run.id)
-            .await
-        {
-            Ok(rows) if rows.is_empty() => String::new(),
-            Ok(rows) => {
-                let total = rows.len();
-                info!(
-                    "Startup compensation: workflow '{}' (id: {}) has {} pending action(s), executing LIFO before resume/fail decision",
-                    task_run.task_name, task_run.id, total
-                );
-                let mgr = CompensationManager::new(app_state.pg_db.clone());
-                match mgr.load_pending(&task_run.id).await {
-                    Ok(()) => {
-                        // RollbackPolicy::Clean runs the full LIFO without
-                        // needing in-memory iteration context. We pass an
-                        // empty IterationResult slice — this is startup
-                        // recovery, the previous run's context is gone.
-                        let results = mgr.execute_all(&RollbackPolicy::Clean, &[]).await;
-                        let attempted = results.len();
-                        let succeeded = results.iter().filter(|r| r.success).count();
-                        let failed = attempted - succeeded;
-                        info!(
-                            "Startup compensation complete for '{}' (id: {}): {}/{} succeeded, {} failed (total pending: {})",
-                            task_run.task_name, task_run.id, succeeded, attempted, failed, total
-                        );
-                        format!(" [auto-compensated: {}/{} succeeded]", succeeded, attempted)
-                    }
-                    Err(e) => {
-                        error!(
-                            "Startup compensation: load_pending failed for task {}: {} — falling through without compensation",
-                            task_run.id, e
-                        );
-                        format!(" [auto-compensation failed: {}]", e)
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    "Startup compensation: could not query pending actions for task {}: {} — falling through without compensation",
-                    task_run.id, e
-                );
-                String::new()
-            }
-        };
+        // An interruption proves nothing wrong with the run, so none of the undo
+        // steps it recorded is run here. They would take its work out of the
+        // folder, and with it whatever else was changed there since.
+        let began_at = where_the_run_began(&app_state.pg_db, &task_run.id).await;
+        if !began_at.is_empty() {
+            info!(
+                "Workflow '{}' (id: {}) was interrupted{}",
+                task_run.task_name, task_run.id, began_at
+            );
+        }
 
         // Programmatic workflows (follow-up, reflection, fixer) are built in-memory
         // and never saved to the workflow library. They cannot be resumed from a DB
@@ -400,7 +379,7 @@ pub async fn resume_interrupted_workflows(
             );
             let reason = format!(
                 "Interrupted by app restart ({} workflow — not resumable){}",
-                kind, compensation_suffix
+                kind, began_at
             );
             if let Err(e) = app_state.pg_db.fail_task_run(&task_run.id, &reason).await {
                 error!(
@@ -428,7 +407,7 @@ pub async fn resume_interrupted_workflows(
             );
             let reason_str = format!(
                 "Interrupted workflow marked as failed ({}){}",
-                reason, compensation_suffix
+                reason, began_at
             );
             if let Err(e) = app_state
                 .pg_db
@@ -440,17 +419,6 @@ pub async fn resume_interrupted_workflows(
                 processed_count += 1;
             }
             continue;
-        }
-
-        // Resume path: compensation has already run (LIFO-undone the crashed
-        // iteration's side effects). If any actions were pending and we
-        // executed them, log that fact; the spawn below then resumes from
-        // the iteration BEFORE those compensations.
-        if !compensation_suffix.is_empty() {
-            info!(
-                "Workflow '{}' (id: {}) resuming after startup compensation:{}",
-                task_run.task_name, task_run.id, compensation_suffix
-            );
         }
 
         // Extract workflow ID from task_run.id (format: unified-workflow-{uuid}-{timestamp})
@@ -617,7 +585,7 @@ pub async fn resume_interrupted_workflows(
                             "Workflow definition {} not found for task {} and task has been running for over {} seconds - marking as failed",
                             wf_id, task_run.id, STALE_RUNNING_TASK_TIMEOUT_SECS
                         );
-                        let reason = format!("Workflow definition '{}' not found and task exceeded stale timeout ({}s)", wf_id, STALE_RUNNING_TASK_TIMEOUT_SECS);
+                        let reason = format!("Workflow definition '{}' not found and task exceeded stale timeout ({}s){}", wf_id, STALE_RUNNING_TASK_TIMEOUT_SECS, began_at);
                         if let Err(e) = app_state.pg_db.fail_task_run(&task_run.id, &reason).await {
                             error!("Failed to mark stale task {} as failed: {}", task_run.id, e);
                         } else {
@@ -637,7 +605,7 @@ pub async fn resume_interrupted_workflows(
                             "Task {} has been running for over {} seconds and workflow fetch failed - marking as failed",
                             task_run.id, STALE_RUNNING_TASK_TIMEOUT_SECS
                         );
-                        let reason2 = format!("Failed to fetch workflow definition and task exceeded stale timeout ({}s): {}", STALE_RUNNING_TASK_TIMEOUT_SECS, e);
+                        let reason2 = format!("Failed to fetch workflow definition and task exceeded stale timeout ({}s): {}{}", STALE_RUNNING_TASK_TIMEOUT_SECS, e, began_at);
                         if let Err(e2) = app_state.pg_db.fail_task_run(&task_run.id, &reason2).await
                         {
                             error!(
@@ -837,7 +805,7 @@ pub async fn resume_interrupted_workflows(
                             "Workflow definition not found by name '{}' for task {} and task has been running for over {} seconds - marking as failed",
                             wf_name, task_run.id, STALE_RUNNING_TASK_TIMEOUT_SECS
                         );
-                        let reason = format!("Workflow definition '{}' not found and task exceeded stale timeout ({}s)", wf_name, STALE_RUNNING_TASK_TIMEOUT_SECS);
+                        let reason = format!("Workflow definition '{}' not found and task exceeded stale timeout ({}s){}", wf_name, STALE_RUNNING_TASK_TIMEOUT_SECS, began_at);
                         if let Err(e) = app_state.pg_db.fail_task_run(&task_run.id, &reason).await {
                             error!("Failed to mark stale task {} as failed: {}", task_run.id, e);
                         } else {
@@ -860,7 +828,7 @@ pub async fn resume_interrupted_workflows(
                             "Task {} has been running for over {} seconds and workflow name lookup failed - marking as failed",
                             task_run.id, STALE_RUNNING_TASK_TIMEOUT_SECS
                         );
-                        let reason = format!("Failed to look up workflow '{}' and task exceeded stale timeout ({}s): {}", wf_name, STALE_RUNNING_TASK_TIMEOUT_SECS, e);
+                        let reason = format!("Failed to look up workflow '{}' and task exceeded stale timeout ({}s): {}{}", wf_name, STALE_RUNNING_TASK_TIMEOUT_SECS, e, began_at);
                         if let Err(e2) = app_state.pg_db.fail_task_run(&task_run.id, &reason).await
                         {
                             error!(
@@ -879,8 +847,8 @@ pub async fn resume_interrupted_workflows(
                 task_run.id, STALE_RUNNING_TASK_TIMEOUT_SECS
             );
             let reason = format!(
-                "No workflow definition could be resolved and task exceeded stale timeout ({}s)",
-                STALE_RUNNING_TASK_TIMEOUT_SECS
+                "No workflow definition could be resolved and task exceeded stale timeout ({}s){}",
+                STALE_RUNNING_TASK_TIMEOUT_SECS, began_at
             );
             if let Err(e) = app_state.pg_db.fail_task_run(&task_run.id, &reason).await {
                 error!("Failed to mark stale task {} as failed: {}", task_run.id, e);
@@ -896,4 +864,81 @@ pub async fn resume_interrupted_workflows(
     }
 
     processed_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::compensation::CompensationManager;
+    use super::*;
+    use std::path::Path;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// What a run records before each AI step of its loop (`handle_run_agentic`).
+    async fn records_an_ai_step(run: &CompensationManager, dir: &Path, iteration: u32) -> String {
+        let commit = git(dir, &["rev-parse", "HEAD"]);
+        let step = CompensationAction {
+            id: format!("comp-run-iter-{iteration}-{commit}"),
+            phase: "agentic".into(),
+            iteration: Some(iteration),
+            action_type: CompensationType::GitReset {
+                commit_hash: commit.clone(),
+                repo_path: dir.to_string_lossy().to_string(),
+            },
+            recorded_at: chrono::Utc::now().to_rfc3339(),
+            description: format!("Reset to pre-iteration-{iteration} commit"),
+        };
+        run.push("run", step).await.expect("record the step");
+        commit
+    }
+
+    /// A restart in the middle of a run: the commit and the open change made
+    /// since its first AI step stay in the folder, and the text names the folder
+    /// and the commit to go back to, also when the run was resumed before.
+    #[tokio::test]
+    async fn an_interrupted_run_keeps_its_work() {
+        let db = PgDb::new_for_test().await;
+        let folder = tempfile::tempdir().expect("tempdir");
+        let dir = folder.path();
+        git(dir, &["init", "-q"]);
+        std::fs::write(dir.join("work.txt"), "before").unwrap();
+        git(dir, &["add", "work.txt"]);
+        git(dir, &["commit", "-q", "-m", "before the run"]);
+
+        let began = records_an_ai_step(&CompensationManager::new(db.clone()), dir, 1).await;
+        std::fs::write(dir.join("work.txt"), "round 1").unwrap();
+        git(dir, &["commit", "-q", "-a", "-m", "round 1"]);
+        // After a restart the run counts its steps from the beginning again.
+        let resumed = records_an_ai_step(&CompensationManager::new(db.clone()), dir, 2).await;
+        std::fs::write(dir.join("work.txt"), "round 2, not committed").unwrap();
+
+        let text = where_the_run_began(&db, "run").await;
+
+        assert_eq!(git(dir, &["rev-parse", "HEAD"]), resumed);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.txt")).unwrap(),
+            "round 2, not committed"
+        );
+        assert!(text.contains(&*dir.to_string_lossy()), "{text}");
+        assert!(text.contains(&began) && !text.contains(&resumed), "{text}");
+        assert_eq!(where_the_run_began(&db, "another run").await, "");
+    }
 }

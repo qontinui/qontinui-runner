@@ -28,8 +28,7 @@ use super::types::{AgenticOutcome, IterationResult, LoopConfig, LoopResult, Node
 ///
 /// Worktree removal is a finalizer, not a peer compensation action. If it were
 /// pushed onto the LIFO stack, `RollbackPolicy::LastGood` would run the git
-/// resets but leak the worktree, and crash-resume would try to git-reset a
-/// deleted path. Keeping it out-of-band sidesteps both problems.
+/// resets but leak the worktree. Keeping it out-of-band sidesteps that.
 pub(crate) struct WorktreeFinalizer {
     pub worktree_path: PathBuf,
     pub branch_name: Option<String>,

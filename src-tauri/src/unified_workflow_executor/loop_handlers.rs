@@ -276,9 +276,8 @@ impl LoopController {
         // Worktree finalizer: drained AFTER the stack has executed, whenever the
         // compensation runs (`compensate`: a rollback policy is active and the
         // exit refuted the work). Keeping worktree removal out-of-stack
-        // avoids two failure modes: (1) LastGood leaking the worktree by only
-        // running the per-iteration resets, and (2) crash-resume trying to
-        // git-reset a path that was already removed.
+        // keeps LastGood, which runs only the per-iteration resets, from
+        // leaking the worktree.
         if compensate {
             if let Some(finalizer) = ctx.worktree_finalizer.take() {
                 let worktree_path = finalizer.worktree_path.to_string_lossy().to_string();

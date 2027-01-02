@@ -99,9 +99,9 @@ impl PgDb {
         Ok(())
     }
 
-    /// Load all unexecuted compensation actions for an execution, ordered by
-    /// `action_index` (insertion order). Intended for startup-resume to
-    /// rehydrate an in-memory stack.
+    /// Load all unexecuted compensation actions for an execution in the order
+    /// they were recorded (`action_index` starts at 0 again after a resume). The
+    /// start reads the first to say where an interrupted run began.
     #[expect(
         clippy::disallowed_methods,
         reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
@@ -122,7 +122,7 @@ impl PgDb {
                 SELECT id, action_json
                 FROM compensation_actions
                 WHERE execution_id = $1 AND NOT executed
-                ORDER BY action_index
+                ORDER BY id
                 "#,
                 &[&execution_id],
             )
