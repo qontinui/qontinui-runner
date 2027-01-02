@@ -177,6 +177,9 @@
 //!   but never delivered as a batch — the runner was down, or the tail was
 //!   re-started past them — carry no such record and CAN be sent later by a
 //!   gap fill or a bind once sync is on.
+//! - **Choice not known** (`settings.json` cannot be read). Nothing is sent
+//!   and the mark stays where it is (`hold_batch`). On an "on" the text goes with
+//!   the session's next text or bind; new text on an "off" steps over it.
 //!
 //! A session never tailed BY THIS BUILD has no floor and no mark, and a bind
 //! replays it from 0 in file order — which, for a session a pre-mark build
@@ -202,6 +205,7 @@ use uuid::Uuid;
 use crate::claude_session::coord_register::{
     AiCoordRegistrar, ResumeParams, TranscriptBindRefusal,
 };
+use crate::egress::TranscriptGate;
 
 use super::transcript_emitter::{TranscriptEmitter, TranscriptOffsetLog};
 use super::usage_totals::{
@@ -322,6 +326,9 @@ pub enum Admit {
     /// Gate 1 is off: consent withheld — mark it passed
     /// ([`SessionTranscriptTailer::withhold_batch`]) so no later fill sends it.
     Withheld,
+    /// Bound, but the user's choice is not known: send nothing and keep the
+    /// text for a later batch ([`SessionTranscriptTailer::hold_batch`]).
+    Held,
 }
 
 /// What the caller of [`SessionTranscriptTailer::bind_and_replay`] asks for.
@@ -671,6 +678,7 @@ struct Coverage {
     bytes_emitted: u64,
     appends_skipped_unbound: u64,
     appends_skipped_gate_off: u64,
+    appends_held_choice_unknown: u64,
     /// Reserved ranges found never queued (see `report_hole_if_any`).
     transcript_holes: u64,
     /// First-seen batches held because their line boundary was unreadable.
@@ -699,7 +707,7 @@ struct Coverage {
     /// idle fleet without losing the ability to say "still nothing bound".
     /// Compared field by field, not as a sum: a held batch moves one count
     /// from `appends_emitted` to `held_batches`, which a sum cannot see.
-    last_reported: [u64; 10],
+    last_reported: [u64; 11],
 }
 
 /// Point-in-time coverage snapshot. `Serialize` so a health/diagnostic surface
@@ -722,6 +730,9 @@ pub struct CoverageReport {
     pub bytes_emitted: u64,
     pub appends_skipped_unbound: u64,
     pub appends_skipped_gate_off: u64,
+    /// Appends not sent because `settings.json` could not be read. The text is
+    /// kept, so they are not part of `appends_skipped_gate_off`.
+    pub appends_held_choice_unknown: u64,
     /// Reserved transcript ranges found never queued (`transcript_hole`).
     pub transcript_holes: u64,
     /// First-seen batches held (not emitted) because their line boundary
@@ -1027,14 +1038,15 @@ impl SessionTranscriptTailer {
         file_start: u64,
         appended: &str,
         truncated: bool,
-        transcript_sync_permitted: bool,
+        gate: TranscriptGate,
     ) {
         self.observe_usage(session_key, path, file_start, appended);
-        match self.admit(session_key, appended.len(), transcript_sync_permitted) {
+        match self.admit(session_key, appended.len(), gate) {
             Admit::Emit => self.emit_batch(session_key, path, file_start, appended, truncated),
             Admit::Withheld => {
                 self.withhold_batch(session_key, path, file_start, appended.len());
             }
+            Admit::Held => self.hold_batch(session_key, path, file_start, appended.len()),
             Admit::Drop => {}
         }
     }
@@ -1044,11 +1056,10 @@ impl SessionTranscriptTailer {
     /// it recorded none (e.g. a session this process has not registered since
     /// a restart): the tenant's `egress_transcript_sync` AND the user's own
     /// toggle.
-    pub(crate) fn transcript_sync_open(&self, session_key: &str) -> bool {
+    pub(crate) fn transcript_sync_open(&self, session_key: &str) -> TranscriptGate {
         crate::egress::transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(
             self.registrar.recorded_tenant(session_key),
         ))
-        .is_open()
     }
 
     /// Gate 1 and the binding, with the coverage bookkeeping. `true` = this
@@ -1066,8 +1077,8 @@ impl SessionTranscriptTailer {
     /// A non-empty append on a BOUND key also heartbeats its coord row (at most
     /// once per [`TRANSCRIPT_HEARTBEAT_INTERVAL`]), before and regardless of
     /// Gate 1 — module header, "Transcript activity is liveness".
-    pub fn admit(&self, session_key: &str, len: usize, transcript_sync_permitted: bool) -> Admit {
-        self.admit_at(session_key, len, transcript_sync_permitted, Instant::now())
+    pub fn admit(&self, session_key: &str, len: usize, gate: TranscriptGate) -> Admit {
+        self.admit_at(session_key, len, gate, Instant::now())
     }
 
     /// [`Self::admit`] with the clock supplied, so tests can step the
@@ -1076,10 +1087,10 @@ impl SessionTranscriptTailer {
         &self,
         session_key: &str,
         len: usize,
-        transcript_sync_permitted: bool,
+        gate: TranscriptGate,
         now: Instant,
     ) -> Admit {
-        self.admit_inner(session_key, len, transcript_sync_permitted, now, false)
+        self.admit_inner(session_key, len, gate, now, false)
     }
 
     /// [`Self::admit`] for a batch of a subagent SIDECHAIN, keyed by the
@@ -1094,13 +1105,8 @@ impl SessionTranscriptTailer {
     /// burying the real holes (module header, "Coverage is the thing to
     /// watch"). The sidechain's liveness meaning is carried separately, to
     /// its parent, by [`Self::note_sidechain_activity`].
-    pub fn admit_sidechain(
-        &self,
-        session_key: &str,
-        len: usize,
-        transcript_sync_permitted: bool,
-    ) -> Admit {
-        self.admit_sidechain_at(session_key, len, transcript_sync_permitted, Instant::now())
+    pub fn admit_sidechain(&self, session_key: &str, len: usize, gate: TranscriptGate) -> Admit {
+        self.admit_sidechain_at(session_key, len, gate, Instant::now())
     }
 
     /// [`Self::admit_sidechain`] with the clock supplied.
@@ -1108,10 +1114,10 @@ impl SessionTranscriptTailer {
         &self,
         session_key: &str,
         len: usize,
-        transcript_sync_permitted: bool,
+        gate: TranscriptGate,
         now: Instant,
     ) -> Admit {
-        self.admit_inner(session_key, len, transcript_sync_permitted, now, true)
+        self.admit_inner(session_key, len, gate, now, true)
     }
 
     /// `admit` and `admit_sidechain`. `sidechain` only changes what an UNBOUND
@@ -1120,7 +1126,7 @@ impl SessionTranscriptTailer {
         &self,
         session_key: &str,
         len: usize,
-        transcript_sync_permitted: bool,
+        gate: TranscriptGate,
         now: Instant,
         sidechain: bool,
     ) -> Admit {
@@ -1138,9 +1144,14 @@ impl SessionTranscriptTailer {
             return Admit::Drop;
         }
 
-        if !transcript_sync_permitted {
+        if !gate.is_open() {
             let mut cov = self.lock_coverage();
             cov.transcript_sync_permitted = Some(false);
+            if gate == TranscriptGate::UserConsentUnknown {
+                cov.appends_held_choice_unknown += 1;
+                // Unbound: the text waits in its file for a bind.
+                return if bound { Admit::Held } else { Admit::Drop };
+            }
             cov.appends_skipped_gate_off += 1;
             return Admit::Withheld;
         }
@@ -1270,6 +1281,26 @@ impl SessionTranscriptTailer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.withhold_locked(session_key, path, file_start, len);
+    }
+
+    /// A batch of a bound session that came while the user's choice is not
+    /// known. The mark of a tracked session stays where it is, so its next
+    /// batch fills the gap. A session without a mark gets one at the first line
+    /// start of this batch: otherwise the next batch would set its own, and only
+    /// a bind would send this one. BLOCKING, like [`Self::withhold_batch`].
+    pub fn hold_batch(&self, session_key: &str, path: &Path, file_start: u64, len: usize) {
+        let lock = self.session_lock(session_key);
+        let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mk = self.mark_key(session_key, path);
+        if self.marks.get(&mk).is_some() {
+            return;
+        }
+        // No line start found in this batch: the next one decides again.
+        let end = file_start + len as u64;
+        let start = next_line_start(path, file_start, end).unwrap_or(end);
+        if start < end {
+            self.init_mark_at(&mk, path, start);
+        }
     }
 
     fn withhold_locked(&self, session_key: &str, path: &Path, file_start: u64, len: usize) {
@@ -1968,6 +1999,7 @@ impl SessionTranscriptTailer {
             bytes_emitted: cov.bytes_emitted,
             appends_skipped_unbound: cov.appends_skipped_unbound,
             appends_skipped_gate_off: cov.appends_skipped_gate_off,
+            appends_held_choice_unknown: cov.appends_held_choice_unknown,
             transcript_holes: cov.transcript_holes,
             held_batches: cov.held_batches,
             autobind_adopted: cov.autobind_adopted,
@@ -2008,6 +2040,7 @@ impl SessionTranscriptTailer {
             report.appends_emitted,
             report.appends_skipped_unbound,
             report.appends_skipped_gate_off,
+            report.appends_held_choice_unknown,
             report.transcript_holes,
             report.held_batches,
             report.autobind_adopted,
@@ -2033,6 +2066,7 @@ impl SessionTranscriptTailer {
                 sessions_unbound = report.sessions_unbound,
                 unbound_session_ids = %report.unbound_session_ids.join(","),
                 appends_skipped_unbound = report.appends_skipped_unbound,
+                appends_held_choice_unknown = report.appends_held_choice_unknown,
                 transcript_holes = report.transcript_holes,
                 held_batches = report.held_batches,
                 autobind_deferred = report.autobind_deferred,
@@ -2054,6 +2088,7 @@ impl SessionTranscriptTailer {
                 bytes_emitted = report.bytes_emitted,
                 appends_skipped_unbound = report.appends_skipped_unbound,
                 appends_skipped_gate_off = report.appends_skipped_gate_off,
+                appends_held_choice_unknown = report.appends_held_choice_unknown,
                 transcript_holes = report.transcript_holes,
                 held_batches = report.held_batches,
                 autobind_adopted = report.autobind_adopted,
@@ -2095,6 +2130,9 @@ mod tests {
     /// A transcript path that does not exist — for the cases that exercise
     /// gating and binding but never need the file.
     const NO_FILE: &str = "/nonexistent/qontinui-tailer-test/none.jsonl";
+
+    const ON: TranscriptGate = TranscriptGate::Open;
+    const OFF: TranscriptGate = TranscriptGate::UserConsentOff;
 
     /// Build a tailer over a tempdir outbox, mirroring production wiring
     /// (registrar and emitter share the SAME outbox `Arc`, and the emitter
@@ -2191,7 +2229,7 @@ mod tests {
             "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n",
         );
 
-        t.on_appended_gated(&csid, &path, 0, "{\"type\":\"user\"}\n", false, true);
+        t.on_appended_gated(&csid, &path, 0, "{\"type\":\"user\"}\n", false, ON);
         let r = t.coverage();
         assert_eq!(r.sessions_unbound, 1, "unbound pane is visible");
         assert_eq!(r.unbound_session_ids, vec![csid.clone()]);
@@ -2203,7 +2241,7 @@ mod tests {
         );
 
         sniff_register(&registrar, &csid);
-        t.on_appended_gated(&csid, &path, 16, "{\"type\":\"assistant\"}\n", false, true);
+        t.on_appended_gated(&csid, &path, 16, "{\"type\":\"assistant\"}\n", false, ON);
         let r = t.coverage();
         assert_eq!(r.sessions_unbound, 0, "binding clears the coverage hole");
         assert_eq!(r.sessions_tailed, 1);
@@ -2226,7 +2264,7 @@ mod tests {
             0,
             "should not leave the machine",
             false,
-            false,
+            OFF,
         );
 
         assert!(transcript_offsets(&outbox).is_empty());
@@ -2274,7 +2312,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..10u64 {
             let at = t0 + Duration::from_secs(i * 5);
-            assert_eq!(t.admit_at(&csid, 8, true, at), Admit::Emit);
+            assert_eq!(t.admit_at(&csid, 8, ON, at), Admit::Emit);
         }
         assert_eq!(
             heartbeats_for(&outbox, coord) - before,
@@ -2285,13 +2323,13 @@ mod tests {
         // A second burst after the window records another.
         let later = t0 + TRANSCRIPT_HEARTBEAT_INTERVAL + Duration::from_secs(1);
         for i in 0..5u64 {
-            t.admit_at(&csid, 8, true, later + Duration::from_secs(i));
+            t.admit_at(&csid, 8, ON, later + Duration::from_secs(i));
         }
         assert_eq!(heartbeats_for(&outbox, coord) - before, 2);
 
         // An empty append is not activity.
         let much_later = later + TRANSCRIPT_HEARTBEAT_INTERVAL * 2;
-        assert_eq!(t.admit_at(&csid, 0, true, much_later), Admit::Drop);
+        assert_eq!(t.admit_at(&csid, 0, ON, much_later), Admit::Drop);
         assert_eq!(heartbeats_for(&outbox, coord) - before, 2);
     }
 
@@ -2306,17 +2344,17 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..3u64 {
             assert_eq!(
-                t.admit_at(&csid, 8, true, t0 + Duration::from_secs(i)),
+                t.admit_at(&csid, 8, ON, t0 + Duration::from_secs(i)),
                 Admit::Drop
             );
         }
-        assert_eq!(t.admit_at(&csid, 8, false, t0), Admit::Withheld);
+        assert_eq!(t.admit_at(&csid, 8, OFF, t0), Admit::Withheld);
         assert_eq!(all_heartbeats(&outbox), 0);
 
         // Bound inside what would have been the throttle window.
         let coord = sniff_register(&registrar, &csid);
         let before = heartbeats_for(&outbox, coord);
-        t.admit_at(&csid, 8, false, t0 + Duration::from_secs(5));
+        t.admit_at(&csid, 8, OFF, t0 + Duration::from_secs(5));
         assert_eq!(
             heartbeats_for(&outbox, coord) - before,
             1,
@@ -2337,7 +2375,7 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..4u64 {
             assert_eq!(
-                t.admit_at(&csid, 8, false, t0 + Duration::from_secs(i)),
+                t.admit_at(&csid, 8, OFF, t0 + Duration::from_secs(i)),
                 Admit::Withheld
             );
         }
@@ -2357,7 +2395,7 @@ mod tests {
         let before = heartbeats_for(&outbox, coord);
 
         for _ in 0..3 {
-            assert_eq!(t.admit(&csid, 8, false), Admit::Withheld);
+            assert_eq!(t.admit(&csid, 8, OFF), Admit::Withheld);
         }
         assert_eq!(heartbeats_for(&outbox, coord) - before, 1);
     }
@@ -2397,7 +2435,7 @@ mod tests {
     /// `admit_sidechain` under the sidechain's own key, then the owner's
     /// liveness note.
     fn sidechain_append(t: &SessionTranscriptTailer, owner: &str, key: &str, at: Instant) -> Admit {
-        let verdict = t.admit_sidechain_at(key, 8, true, at);
+        let verdict = t.admit_sidechain_at(key, 8, ON, at);
         t.note_sidechain_activity_at(owner, 8, at);
         verdict
     }
@@ -2450,16 +2488,16 @@ mod tests {
         let before = heartbeats_for(&outbox, coord);
 
         let t0 = Instant::now();
-        assert_eq!(t.admit_at(&csid, 8, true, t0), Admit::Emit);
+        assert_eq!(t.admit_at(&csid, 8, ON, t0), Admit::Emit);
         sidechain_append(&t, &owner, &a, t0 + Duration::from_secs(1));
         sidechain_append(&t, &owner, &b, t0 + Duration::from_secs(2));
-        t.admit_at(&csid, 8, true, t0 + Duration::from_secs(3));
+        t.admit_at(&csid, 8, ON, t0 + Duration::from_secs(3));
         assert_eq!(heartbeats_for(&outbox, coord) - before, 1);
 
         // A sidechain that claims the slot first holds it for the parent too.
         let w2 = t0 + TRANSCRIPT_HEARTBEAT_INTERVAL + Duration::from_secs(1);
         sidechain_append(&t, &owner, &a, w2);
-        t.admit_at(&csid, 8, true, w2 + Duration::from_secs(1));
+        t.admit_at(&csid, 8, ON, w2 + Duration::from_secs(1));
         assert_eq!(heartbeats_for(&outbox, coord) - before, 2);
     }
 
@@ -2498,11 +2536,11 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..3u64 {
             assert_eq!(
-                t.admit_sidechain_at("agent-x", 8, true, t0 + Duration::from_secs(i)),
+                t.admit_sidechain_at("agent-x", 8, ON, t0 + Duration::from_secs(i)),
                 Admit::Drop
             );
         }
-        assert_eq!(t.admit_sidechain_at("agent-y", 8, false, t0), Admit::Drop);
+        assert_eq!(t.admit_sidechain_at("agent-y", 8, OFF, t0), Admit::Drop);
         let r = t.coverage();
         assert!(
             r.unbound_session_ids.is_empty(),
@@ -2515,7 +2553,7 @@ mod tests {
 
         // The parent lane is unchanged: an unbound SESSION key is still a hole.
         let csid = Uuid::new_v4().to_string();
-        assert_eq!(t.admit_at(&csid, 8, true, t0), Admit::Drop);
+        assert_eq!(t.admit_at(&csid, 8, ON, t0), Admit::Drop);
         let r = t.coverage();
         assert_eq!(r.unbound_session_ids, vec![csid]);
         assert_eq!(r.appends_skipped_unbound, 1);
@@ -2543,7 +2581,7 @@ mod tests {
         // The parent's OWN append in the next window heartbeats, but is not a
         // sidechain heartbeat; a sidechain note behind it is throttled.
         let w2 = t0 + TRANSCRIPT_HEARTBEAT_INTERVAL + Duration::from_secs(1);
-        assert_eq!(t.admit_at(&csid, 8, false, w2), Admit::Withheld);
+        assert_eq!(t.admit_at(&csid, 8, OFF, w2), Admit::Withheld);
         t.note_sidechain_activity_at(&csid, 8, w2 + Duration::from_secs(1));
         assert_eq!(heartbeats_for(&outbox, coord) - before, 2);
         assert_eq!(t.coverage().sidechain_heartbeats, 1);
@@ -2682,7 +2720,7 @@ mod tests {
         t.note_sidechain_activity_at(&parent, 8, t0);
         // One unbound session, none tailed: the blind state.
         let unbound = Uuid::new_v4().to_string();
-        assert_eq!(t.admit_at(&unbound, 8, true, t0), Admit::Drop);
+        assert_eq!(t.admit_at(&unbound, 8, ON, t0), Admit::Drop);
         let r = t.coverage();
         assert!(r.sessions_unbound > 0 && r.sessions_tailed == 0, "blind");
 
@@ -2759,8 +2797,8 @@ mod tests {
         let csid = Uuid::new_v4().to_string();
         sniff_register(&registrar, &csid);
 
-        t.on_appended_gated(&csid, NO_FILE.as_ref(), 0, "aaaa", false, true);
-        t.on_appended_gated(&csid, NO_FILE.as_ref(), 4, "bb", false, true);
+        t.on_appended_gated(&csid, NO_FILE.as_ref(), 0, "aaaa", false, ON);
+        t.on_appended_gated(&csid, NO_FILE.as_ref(), 4, "bb", false, ON);
 
         assert_eq!(transcript_offsets(&outbox), vec![0, 4]);
         let r = t.coverage();
@@ -2784,7 +2822,7 @@ mod tests {
         let first_coord_id = {
             let (t, registrar, outbox) = tailer(dir.path());
             let sid = sniff_register(&registrar, &csid);
-            t.on_appended_gated(&csid, NO_FILE.as_ref(), 0, "0123456789", false, true);
+            t.on_appended_gated(&csid, NO_FILE.as_ref(), 0, "0123456789", false, ON);
             assert_eq!(transcript_offsets(&outbox), vec![0]);
             sid
         };
@@ -2797,7 +2835,7 @@ mod tests {
             "the registrar mints a fresh coord session id per process — which is \
              exactly why the lane cannot be keyed on it"
         );
-        t2.on_appended_gated(&csid, NO_FILE.as_ref(), 10, "abcde", false, true);
+        t2.on_appended_gated(&csid, NO_FILE.as_ref(), 10, "abcde", false, ON);
 
         // The post-restart chunk continues the lane at 10, NOT at 0. At 0 it
         // would collide with the pre-restart chunk under any read that joins
@@ -2954,7 +2992,7 @@ mod tests {
         let path = jsonl(dir.path(), &csid, &format!("{l1}{l2}"));
 
         // Pre-bind: the watcher read l1 and dropped it (unbound).
-        t.on_appended_gated(&csid, &path, 0, l1, false, true);
+        t.on_appended_gated(&csid, &path, 0, l1, false, ON);
         assert!(transcript_offsets(&outbox).is_empty());
 
         let o = bind(&t, &csid, &path);
@@ -2969,10 +3007,10 @@ mod tests {
             l1.len() as u64,
             &format!("{l2}{l3}"),
             false,
-            true,
+            ON,
         );
         // A re-delivery of an old batch is inert.
-        t.on_appended_gated(&csid, &path, 0, l1, false, true);
+        t.on_appended_gated(&csid, &path, 0, l1, false, ON);
 
         assert_eq!(
             delivered(&outbox, o.coord_session_id),
@@ -3000,7 +3038,7 @@ mod tests {
                     for i in 0..200 {
                         let line = format!("{{\"round\":{round},\"i\":{i}}}\n");
                         append(&path, &line);
-                        t.on_appended_gated(&csid, &path, cursor, &line, false, true);
+                        t.on_appended_gated(&csid, &path, cursor, &line, false, ON);
                         cursor += line.len() as u64;
                     }
                 })
@@ -3172,7 +3210,7 @@ mod tests {
         let floor = (l1.len() + l2.len()) as u64;
 
         append(&path, l3);
-        t.on_appended_gated(&csid, &path, floor, l3, false, true);
+        t.on_appended_gated(&csid, &path, floor, l3, false, ON);
         assert_eq!(
             delivered(&outbox, coord),
             l3,
@@ -3190,7 +3228,7 @@ mod tests {
 
         // Live continues from the mark: no duplicate of l3, nothing reordered.
         append(&path, l4);
-        t.on_appended_gated(&csid, &path, floor + l3.len() as u64, l4, false, true);
+        t.on_appended_gated(&csid, &path, floor + l3.len() as u64, l4, false, ON);
         assert_eq!(delivered(&outbox, coord), format!("{l3}{l1}{l2}{l4}"));
 
         let again = bind(&t, &csid, &path);
@@ -3220,14 +3258,7 @@ mod tests {
         let tail_start = (l1.len() + head.len()) as u64;
 
         append(&path, &format!("{rest}{l3}"));
-        t.on_appended_gated(
-            &csid,
-            &path,
-            tail_start,
-            &format!("{rest}{l3}"),
-            false,
-            true,
-        );
+        t.on_appended_gated(&csid, &path, tail_start, &format!("{rest}{l3}"), false, ON);
         assert_eq!(
             delivered(&outbox, coord),
             l3,
@@ -3254,7 +3285,7 @@ mod tests {
         sniff_register(&registrar, &csid);
         let missing: &Path = NO_FILE.as_ref();
 
-        t.on_appended_gated(&csid, missing, 16, "{\"n\":3}\n", false, true);
+        t.on_appended_gated(&csid, missing, 16, "{\"n\":3}\n", false, ON);
 
         assert!(transcript_offsets(&outbox).is_empty(), "batch held");
         assert!(
@@ -3286,12 +3317,12 @@ mod tests {
         // watcher delivers its truncated re-read.
         let b = "{\"v\":\"b1-rewritten\"}\n{\"v\":\"b2\"}\n";
         std::fs::write(&path, b).unwrap();
-        t.on_appended_gated(&csid, &path, 0, b, true, false);
+        t.on_appended_gated(&csid, &path, 0, b, true, OFF);
 
         // Sync on again.
         let b3 = "{\"v\":\"b3\"}\n";
         append(&path, b3);
-        t.on_appended_gated(&csid, &path, b.len() as u64, b3, false, true);
+        t.on_appended_gated(&csid, &path, b.len() as u64, b3, false, ON);
 
         assert_eq!(delivered(&outbox, coord), format!("{l1}{b3}"));
     }
@@ -3310,12 +3341,12 @@ mod tests {
 
         append(&path, &format!("{l2}{l3}"));
         // l2's batch never arrived (the gap); l3 arrives while sync is off.
-        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, false);
+        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, OFF);
         assert_eq!(t.coverage().transcript_holes, 1);
 
         append(&path, l4);
         let at = (l1.len() + l2.len() + l3.len()) as u64;
-        t.on_appended_gated(&csid, &path, at, l4, false, true);
+        t.on_appended_gated(&csid, &path, at, l4, false, ON);
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l4}"));
     }
 
@@ -3331,9 +3362,9 @@ mod tests {
         let coord = bind(&t, &csid, &path).coord_session_id;
 
         append(&path, l2);
-        t.on_appended_gated(&csid, &path, l1.len() as u64, l2, false, false);
+        t.on_appended_gated(&csid, &path, l1.len() as u64, l2, false, OFF);
         append(&path, l3);
-        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, true);
+        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, ON);
 
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l3}"));
     }
@@ -3353,7 +3384,7 @@ mod tests {
         let coord = sniff_register(&registrar, &csid);
 
         append(&path, &lines[5]);
-        t.on_appended_gated(&csid, &path, 40, &lines[5], false, true);
+        t.on_appended_gated(&csid, &path, 40, &lines[5], false, ON);
         let lane_before_prefix = t.emitter.offsets().next_offset(&csid);
 
         let o = bind(&t, &csid, &path);
@@ -3383,7 +3414,7 @@ mod tests {
         append(&path, l2);
         append(&path, l3);
         // Only l3's batch arrives (l2's was deferred and lost to a restart).
-        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, true);
+        t.on_appended_gated(&csid, &path, (l1.len() + l2.len()) as u64, l3, false, ON);
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l2}{l3}"));
     }
 
@@ -3406,7 +3437,7 @@ mod tests {
         let again = bind(&t, &csid, &path);
         assert_eq!(again.replayed_bytes, c.len() as u64);
         // The watcher now reports the truncation it saw, with the same bytes.
-        t.on_appended_gated(&csid, &path, 0, c, true, true);
+        t.on_appended_gated(&csid, &path, 0, c, true, ON);
 
         assert_eq!(delivered(&outbox, coord), format!("{a}{c}"));
     }
@@ -3487,9 +3518,9 @@ mod tests {
             .join(format!("{csid}.jsonl"));
         assert_ne!(alias, path);
         append(&path, l2);
-        t.on_appended_gated(&csid, &alias, l1.len() as u64, l2, false, true);
+        t.on_appended_gated(&csid, &alias, l1.len() as u64, l2, false, ON);
         // And a startup-style re-read from 0 through the alias is inert.
-        t.on_appended_gated(&csid, &alias, 0, &format!("{l1}{l2}"), false, true);
+        t.on_appended_gated(&csid, &alias, 0, &format!("{l1}{l2}"), false, ON);
 
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l2}"));
     }
@@ -3568,7 +3599,7 @@ mod tests {
         ]);
 
         append(&path, l3);
-        t.on_appended_gated(&csid, &path, end as u64, l3, false, true);
+        t.on_appended_gated(&csid, &path, end as u64, l3, false, ON);
         assert_eq!(t.coverage().transcript_holes, 1);
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l3}"), "no re-send");
 
@@ -3576,7 +3607,7 @@ mod tests {
         let l4 = "{\"n\":4}\n";
         append(&path, l4);
         let at = std::fs::metadata(&path).unwrap().len() - l4.len() as u64;
-        t.on_appended_gated(&csid, &path, at, l4, false, true);
+        t.on_appended_gated(&csid, &path, at, l4, false, ON);
         assert_eq!(t.coverage().transcript_holes, 1);
     }
 
@@ -3701,7 +3732,7 @@ mod tests {
         let batch =
             usage_line("m1", "claude-opus-5-5", 10) + &usage_line("m1", "claude-opus-5-5", 30);
         append(&path, &batch);
-        t.on_appended_gated(&csid, &path, 0, &batch, false, false);
+        t.on_appended_gated(&csid, &path, 0, &batch, false, OFF);
 
         let f = t.flush_usage_once(true);
         assert_eq!(
@@ -3743,7 +3774,7 @@ mod tests {
         assert_eq!(t.flush_usage_once(true).queued, 0, "unchanged: not re-sent");
         let more = usage_line("m2", "claude-opus-5-5", 5);
         append(&path, &more);
-        t.on_appended_gated(&csid, &path, batch.len() as u64, &more, false, true);
+        t.on_appended_gated(&csid, &path, batch.len() as u64, &more, false, ON);
         assert_eq!(t.flush_usage_once(true).queued, 1);
         assert_eq!(usage_rows(&outbox).len(), 2);
     }
@@ -3760,7 +3791,7 @@ mod tests {
         let path = jsonl(dir.path(), &csid, "");
         let batch = usage_line("m1", "claude-opus-5-5", 3);
         append(&path, &batch);
-        t.on_appended_gated(&csid, &path, 0, &batch, false, false);
+        t.on_appended_gated(&csid, &path, 0, &batch, false, OFF);
         assert_eq!(t.flush_usage_once(true).queued, 1);
 
         // The totals are clean (already shipped); the close re-sends them
@@ -3847,5 +3878,151 @@ mod tests {
             200,
             "the close row carries the final totals"
         );
+    }
+
+    /// The gate as production asks it: the tenant's switch on, and the user's
+    /// own toggle in a `settings.json` that breaks and is repaired.
+    mod settings_unreadable {
+        use super::*;
+        use crate::egress::test_support::{pin, EgressPin};
+        use crate::egress::{Flow, Level};
+
+        const SAYS_ON: &str = r#"{"coord_sync_enabled":true,"coord_sync_default_on_applied":true}"#;
+        const SAYS_OFF: &str =
+            r#"{"coord_sync_enabled":false,"coord_sync_default_on_applied":true}"#;
+        /// [`SAYS_OFF`] with its end missing.
+        const CUT_OFF: &str = r#"{"coord_sync_enabled":false,"coord_sync_def"#;
+
+        fn line(n: u8) -> String {
+            format!("{{\"n\":{n}}}\n")
+        }
+
+        fn lines<const N: usize>(ns: [u8; N]) -> String {
+            ns.map(line).concat()
+        }
+
+        /// One session, its transcript and its reader.
+        struct Fixture {
+            t: Arc<SessionTranscriptTailer>,
+            registrar: Arc<AiCoordRegistrar>,
+            outbox: Arc<OutboxWriter>,
+            csid: String,
+            path: PathBuf,
+            _tenant_on: EgressPin,
+            amb: crate::test_env::IsolatedAmbient,
+        }
+
+        impl Fixture {
+            fn new(body: &str) -> Self {
+                let amb = crate::test_env::isolated_ambient();
+                let (t, registrar, outbox) = tailer(amb.dir());
+                let csid = Uuid::new_v4().to_string();
+                let path = jsonl(amb.dir(), &csid, body);
+                Self {
+                    t,
+                    registrar,
+                    outbox,
+                    csid,
+                    path,
+                    _tenant_on: pin(Flow::TranscriptSync, Level::On),
+                    amb,
+                }
+            }
+
+            /// `text` is appended while `settings.json` reads `settings`.
+            fn arrives(&self, settings: &str, text: &str) {
+                self.amb.write_settings_json(settings);
+                let at = std::fs::metadata(&self.path).unwrap().len();
+                append(&self.path, text);
+                self.t.on_appended(&self.csid, &self.path, at, text, false);
+            }
+
+            fn mark(&self) -> u64 {
+                self.t
+                    .current_mark(&self.t.mark_key(&self.csid, &self.path))
+            }
+        }
+
+        /// Text that comes while the file cannot be read is not sent, the mark
+        /// does not pass it, and it goes with the next text once the file says
+        /// "on".
+        #[test]
+        fn held_text_goes_once_the_settings_say_on() {
+            let f = Fixture::new(&line(1));
+            let coord = bind(&f.t, &f.csid, &f.path).coord_session_id;
+            f.arrives(SAYS_ON, &line(2));
+            let mark = f.mark();
+
+            f.arrives(CUT_OFF, &line(3));
+            assert_eq!(delivered(&f.outbox, coord), lines([1, 2]), "nothing more");
+            assert_eq!(f.mark(), mark, "the mark stays below the held text");
+
+            f.arrives(SAYS_ON, &line(4));
+            assert_eq!(delivered(&f.outbox, coord), lines([1, 2, 3, 4]));
+        }
+
+        /// An "off" stays in force when the file then breaks: what is said after
+        /// that is kept back like what was said before, and no "on" sends it.
+        #[test]
+        fn a_saved_off_holds_while_the_settings_are_unreadable() {
+            let f = Fixture::new(&line(1));
+            let coord = bind(&f.t, &f.csid, &f.path).coord_session_id;
+            f.arrives(SAYS_OFF, &line(2));
+            f.arrives(CUT_OFF, &line(3));
+            f.arrives(SAYS_ON, &line(4));
+            assert_eq!(delivered(&f.outbox, coord), lines([1, 4]));
+        }
+
+        /// Held text is stepped over when the file then says "off", and a later
+        /// "on" does not send it.
+        #[test]
+        fn held_text_is_stepped_over_once_the_settings_say_off() {
+            let f = Fixture::new(&line(1));
+            let coord = bind(&f.t, &f.csid, &f.path).coord_session_id;
+            f.arrives(CUT_OFF, &line(2));
+            f.arrives(SAYS_OFF, &line(3));
+            f.arrives(SAYS_ON, &line(4));
+            assert_eq!(delivered(&f.outbox, coord), lines([1, 4]));
+        }
+
+        /// A session first seen while the file cannot be read loses nothing,
+        /// whether its transcript is new or has earlier text (which only a bind
+        /// sends).
+        #[test]
+        fn a_session_first_seen_while_the_settings_are_unreadable_loses_nothing() {
+            for earlier in [String::new(), line(0)] {
+                let f = Fixture::new(&earlier);
+                let coord = sniff_register(&f.registrar, &f.csid);
+                f.arrives(CUT_OFF, &line(1));
+                assert_eq!(delivered(&f.outbox, coord), "", "after {earlier:?}");
+                f.arrives(SAYS_ON, &line(2));
+                assert_eq!(
+                    delivered(&f.outbox, coord),
+                    lines([1, 2]),
+                    "after {earlier:?}"
+                );
+            }
+        }
+
+        /// The coverage report tells held text from text an "off" kept back,
+        /// for a bound session and for one whose text waits for its bind.
+        #[test]
+        fn held_text_is_counted_apart_from_withheld_text() {
+            for bound in [true, false] {
+                let f = Fixture::new("");
+                if bound {
+                    sniff_register(&f.registrar, &f.csid);
+                }
+                let counts = || {
+                    let report = serde_json::to_value(f.t.coverage()).unwrap();
+                    ["appends_held_choice_unknown", "appends_skipped_gate_off"]
+                        .map(|key| report[key].as_u64())
+                };
+                f.arrives(CUT_OFF, &line(1));
+                assert_eq!(counts(), [Some(1), Some(0)], "bound: {bound}");
+                f.arrives(SAYS_OFF, &line(2));
+                assert_eq!(counts(), [Some(1), Some(1)], "bound: {bound}");
+            }
+        }
     }
 }

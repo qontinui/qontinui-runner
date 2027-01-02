@@ -518,6 +518,32 @@ mod tests {
         );
     }
 
+    /// Through the production gate. With the defaults in place of a file that
+    /// does not parse, the row would be queued.
+    #[test]
+    fn unreadable_settings_write_nothing() {
+        let amb = crate::test_env::isolated_ambient();
+        let outbox = Arc::new(OutboxWriter::open(amb.dir().join("outbox.jsonl")).unwrap());
+        let em = RestoreRecordEmitter::new(
+            outbox.clone(),
+            Uuid::new_v4(),
+            Box::new(|_: &str| Some(Uuid::from_u128(1))),
+        );
+
+        // A saved "off" whose last brace is missing.
+        amb.write_settings_json(
+            r#"{"coord_sync_default_on_applied":true,"session_metadata_sync_enabled":false"#,
+        );
+        em.emit(&rec("sess-1", "term-linked"), None);
+        assert!(outbox.pending().unwrap().is_empty());
+
+        amb.write_settings_json(
+            r#"{"coord_sync_default_on_applied":true,"session_metadata_sync_enabled":true}"#,
+        );
+        em.emit(&rec("sess-1", "term-linked"), None);
+        assert_eq!(outbox.pending().unwrap().len(), 1, "readable, and on");
+    }
+
     #[test]
     fn unlinked_terminal_writes_nothing() {
         let (em, outbox, _dir) = emitter(Uuid::new_v4(), true);

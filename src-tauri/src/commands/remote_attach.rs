@@ -88,7 +88,12 @@ pub async fn mirror_attach_preference_to_coord(
 /// The connect-time mirror: read the saved preference and push it, logging
 /// rather than raising. Called by the backend relay on its `connected` ack.
 pub async fn mirror_attach_preference_logged(coord_base: String) {
-    let pref = crate::settings::get_remote_attach_preference();
+    let loaded = crate::settings::read_settings_from_disk();
+    if !loaded.is_authoritative() {
+        warn!("remote attach: settings.json cannot be read, so coord keeps the preference it has");
+        return;
+    }
+    let pref = loaded.settings.remote_attach.accept_remote_attach;
     if let Err(e) = mirror_attach_preference_to_coord(&coord_base, pref).await {
         warn!(
             error = %e,
@@ -1846,6 +1851,40 @@ mod relay_timeout_tests {
         assert_eq!(
             with_sha.target_runner.unwrap().served_sha.as_deref(),
             Some("def")
+        );
+    }
+}
+
+#[cfg(test)]
+mod preference_mirror_tests {
+    use super::{json, mirror_attach_preference_logged, Value};
+
+    /// Coord keeps the preference it has while `settings.json` cannot be read,
+    /// and gets the saved one once it can.
+    #[tokio::test]
+    async fn coord_is_sent_no_preference_while_settings_are_unreadable() {
+        let amb = crate::test_env::isolated_ambient();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let app = axum::Router::new().route(
+            "/coord/devices/me/attach-preference",
+            axum::routing::put(move |axum::Json(body): axum::Json<Value>| async move {
+                sent.send(body).unwrap();
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let cut = r#"{"remote_attach":{"accept_remote_attach":"off"}"#;
+        amb.write_settings_json(cut);
+        mirror_attach_preference_logged(base.clone()).await;
+        assert!(received.try_recv().is_err(), "nothing is sent");
+
+        amb.write_settings_json(&format!("{cut}}}"));
+        mirror_attach_preference_logged(base).await;
+        assert_eq!(
+            received.try_recv().unwrap(),
+            json!({"accept_remote_attach": "off"})
         );
     }
 }

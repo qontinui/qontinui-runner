@@ -1247,8 +1247,8 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
             <div className="text-muted-foreground">
               The values shown below are placeholders, not your saved configuration. Your account,
               tier and tokens are unchanged; the runner is deliberately refusing to save settings
-              until this file can be read, so it cannot overwrite it with defaults. Fix or move the
-              file and restart.
+              until this file can be read, so it cannot overwrite it with defaults. Repair the file
+              and restart. Moving it away resets every setting, and sync is on then.
             </div>
           </div>
         </div>

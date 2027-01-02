@@ -425,6 +425,10 @@ pub(crate) async fn launch(
 
     let session_id = uuid::Uuid::new_v4().to_string();
     let prompt = compose_prompt(&spec.prompt, &spec.mcp_connections);
+    // First, or an unreadable settings.json is refused as an empty allow-list.
+    if let Some(refusal) = crate::model_gateway::spawn_refusal() {
+        return Err(refusal);
+    }
     let args = claude_args(
         &session_id,
         spec.model.as_deref(),

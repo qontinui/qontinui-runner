@@ -1497,6 +1497,9 @@ pub(crate) async fn flush() {
         lock_emitter().clear();
         return;
     }
+    if crate::settings::get_report_pressure_stops() != Some(true) {
+        return; // Not known, or switched off a moment ago: nothing is sent, the queue waits.
+    }
     queue_trailing(&mut lock_emitter(), Instant::now());
     let Some(device) = crate::fleet::load_device_file() else {
         return;

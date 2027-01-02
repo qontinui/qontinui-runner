@@ -136,15 +136,12 @@ fn an_unguarded_worker_reaching_workspace_root_persists_nothing_into_the_fixture
     );
 }
 
-/// The `coord_sync` drain loop's door, entered the way the measured writes
-/// were: `egress::transcript_sync_permitted()` → `transcript_gate_with` →
-/// `settings::get_coord_sync_enabled()`, on a multi-thread runtime's
-/// `tokio-rt-worker`, which no test can hand its `env_lock`. The egress pin is
-/// thread-local, so the worker takes it: with the tenant switch ON the gate
-/// reads the user's consent from `settings.json`.
+/// A getter that loads the settings, entered the way the measured writes were:
+/// on a multi-thread runtime's `tokio-rt-worker`, which no test can hand its
+/// `env_lock`.
 #[cfg(unix)]
 #[test]
-fn an_unguarded_tokio_worker_reaching_get_coord_sync_enabled_persists_nothing() {
+fn an_unguarded_tokio_worker_reaching_a_settings_getter_persists_nothing() {
     let amb = crate::test_env::isolated_ambient();
     let _xdg = xdg_config_home_inside(amb.dir());
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -153,11 +150,7 @@ fn an_unguarded_tokio_worker_reaching_get_coord_sync_enabled_persists_nothing() 
         .expect("build a multi-thread runtime");
     let thread = rt.block_on(async {
         tokio::spawn(async {
-            let _tenant_switch = crate::egress::test_support::pin(
-                crate::egress::Flow::TranscriptSync,
-                crate::egress::Level::On,
-            );
-            let _ = crate::egress::transcript_sync_permitted();
+            let _ = crate::settings::get_session_metadata_sync_enabled();
             std::thread::current().name().map(str::to_string)
         })
         .await
@@ -175,16 +168,12 @@ fn an_unguarded_tokio_worker_reaching_get_coord_sync_enabled_persists_nothing() 
         "an unguarded runtime worker wrote a settings document into the live fixture"
     );
 
-    // Positive control on the SAME fixture: the same chain on this guarded
+    // Positive control on the SAME fixture: the same call on this guarded
     // thread persists, so the worker's empty fixture is the gate's refusal.
-    let _tenant_switch = crate::egress::test_support::pin(
-        crate::egress::Flow::TranscriptSync,
-        crate::egress::Level::On,
-    );
-    let _ = crate::egress::transcript_sync_permitted();
+    let _ = crate::settings::get_session_metadata_sync_enabled();
     assert!(
         amb.dir().join("settings.json").is_file(),
-        "a guarded thread's load through the drain loop's chain persists — the door must be a writer here"
+        "a guarded thread's load persists — the door must be a writer here"
     );
 }
 

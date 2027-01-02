@@ -2203,6 +2203,54 @@ mod coord_sync_tests {
         let reloaded = load_migrated(&serde_json::to_string(&s).unwrap());
         assert!(!reloaded.coord_sync_enabled);
     }
+
+    /// While the file is there and cannot be read, the choice is an "off" read
+    /// last, and otherwise not known. With no file it is a fresh install's
+    /// default. Asking writes nothing.
+    #[test]
+    fn the_sync_choice_while_settings_json_cannot_be_read() {
+        let amb = crate::test_env::isolated_ambient();
+        assert_eq!(get_coord_sync_enabled_if_known(), Some(true), "no file");
+        let cut = r#"{"coord_sync_enabled":false,"coord_sync_def"#;
+        for (contents, known) in [
+            (cut, None),
+            (
+                r#"{"coord_sync_enabled":true,"coord_sync_default_on_applied":true}"#,
+                Some(true),
+            ),
+            (cut, None),
+            (
+                r#"{"coord_sync_enabled":false,"coord_sync_default_on_applied":true}"#,
+                Some(false),
+            ),
+            (cut, Some(false)),
+        ] {
+            let path = amb.write_settings_json(contents);
+            assert_eq!(get_coord_sync_enabled_if_known(), known, "{contents}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), contents);
+        }
+    }
+
+    /// An unreadable file is logged when it breaks, not at each question. The
+    /// range leaves room for tests in parallel, which share the recorded fault.
+    #[test]
+    fn an_unreadable_settings_file_is_logged_once_per_change() {
+        let amb = crate::test_env::isolated_ambient();
+        let logs = crate::condition_secrets::test_support::LogCapture::start();
+        for _ in 0..20 {
+            amb.write_settings_json("{}");
+            assert!(read_settings_from_disk().is_authoritative());
+            amb.write_settings_json(r#"{"coord_sync_enabled":false,"coord_sync_def"#);
+            for _ in 0..10 {
+                assert!(!read_settings_from_disk().is_authoritative());
+            }
+        }
+        let logged = logs.text().matches("Settings unreadable").count();
+        assert!(
+            (10..100).contains(&logged),
+            "broke 20 times, asked 200 times, logged {logged} times"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4940,7 +4988,7 @@ pub enum SettingsProvenance {
     /// user's state (there is nothing to lose), so this is authoritative.
     FreshInstall,
     /// A `settings.json` (or its directory) existed but could not be read or
-    /// parsed. The accompanying `Settings` is a DEFAULT placeholder: its
+    /// parsed. The accompanying `Settings` is a [`placeholder`]: its
     /// identity-bearing fields (`tier`, `web_integration.runner_token`,
     /// `setup_completed`, `qontinui_user_id`, sync toggles) are **not** the
     /// user's values and must never be persisted, nor used to deny a
@@ -4982,12 +5030,13 @@ impl LoadedSettings {
     }
 
     /// The canonical user-facing message for an unreadable settings file.
-    /// Deliberately names the remediation (fix/move the file) rather than
+    /// Deliberately names the remediation (repair the file) rather than
     /// implying the user is signed out or on a lower tier.
     pub fn unreadable_message(&self) -> String {
         format!(
             "settings.json could not be read ({}) — the runner cannot determine your \
-             saved configuration. Nothing was changed. Fix or move {} and retry.",
+             saved configuration. Nothing was changed. Repair {} and retry. Moving it away \
+             resets every setting.",
             self.error.as_deref().unwrap_or("unknown error"),
             settings_path_for_display(),
         )
@@ -5077,8 +5126,14 @@ fn record_settings_fault(fault: Option<SettingsFault>) {
             }
         }
     }
-    if let Ok(mut guard) = SETTINGS_FAULT.write() {
-        *guard = fault;
+    let error = fault.as_ref().map(|f| f.error.clone());
+    let previous = match SETTINGS_FAULT.write() {
+        Ok(mut guard) => std::mem::replace(&mut *guard, fault),
+        Err(_) => None,
+    };
+    // Logged once per change: the file is asked for many times a second.
+    if let Some(error) = error.filter(|new| previous.is_none_or(|old| old.error != *new)) {
+        error!("Settings unreadable — refusing to synthesize defaults: {error}");
     }
 }
 
@@ -5115,7 +5170,8 @@ struct CachedSettings {
 /// did it a second, independent time — so N concurrent opens paid 2N full JSON
 /// parses of the whole document for values that change only when the operator
 /// edits them. Follows the in-repo precedent at
-/// `crate::terminal::transcript`'s `CachedSession`.
+/// `crate::terminal::transcript`'s `CachedSession`. A file that stops parsing
+/// leaves its entry in place: [`placeholder`] reads it.
 static SETTINGS_CACHE: once_cell::sync::Lazy<std::sync::Mutex<HashMap<PathBuf, CachedSettings>>> =
     once_cell::sync::Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -5158,14 +5214,13 @@ pub(crate) fn read_settings_from_disk() -> LoadedSettings {
         Ok(p) => p,
         Err(e) => {
             let error = format!("cannot resolve settings path: {e}");
-            error!("Settings unreadable — refusing to synthesize defaults: {error}");
             record_settings_fault(Some(SettingsFault {
                 path: settings_path_for_display(),
                 error: error.clone(),
                 detected_at_unix: now_unix(),
             }));
             return LoadedSettings {
-                settings: Settings::default(),
+                settings: placeholder(None),
                 provenance: SettingsProvenance::Unreadable,
                 error: Some(error),
             };
@@ -5174,20 +5229,54 @@ pub(crate) fn read_settings_from_disk() -> LoadedSettings {
     read_settings_from_path(&path)
 }
 
+/// What a load returns while `settings.json` cannot be read: the defaults, with
+/// every choice closed that a default would open again. A switch that sends
+/// something is off, also when it was read as on: the broken file may say "off".
+/// A protection stays as this process read it last; if it has read none since
+/// it last wrote the file, the strict one applies.
+fn placeholder(path: Option<&std::path::Path>) -> Settings {
+    let mut s = Settings::default();
+    s.ai.git_op_federation_enabled = false;
+    s.mobile.lan_discovery_enabled = false;
+    s.remote_attach.accept_remote_attach = AcceptRemoteAttach::Off;
+    s.performance.share_terminal_output = false;
+    s.web_integration.enabled = false;
+    s.coord_sync_enabled = false;
+    s.session_metadata_sync_enabled = false;
+    let cache = SETTINGS_CACHE.lock().ok();
+    if let Some(last) = path.and_then(|p| cache.as_ref()?.get(p)) {
+        s.security = last.settings.security.clone();
+        s.paths = last.settings.paths.clone();
+        s.claude_session_permission = last.settings.claude_session_permission.clone();
+    } else {
+        s.security = crate::security::engine::SecuritySettings {
+            default_profile: "strict".to_string(),
+            custom_policy: None,
+            audit_enabled: true,
+            audit_retention_days: 36_500, // what is older is deleted
+            credential_proxy_enabled: true,
+            network_proxy_enabled: true,
+        };
+        s.paths.strict_mode = true;
+        s.claude_session_permission =
+            crate::session::launch_spec::SessionPermissionSetting::AllowList { tools: Vec::new() };
+    }
+    s
+}
+
 /// [`read_settings_from_disk`] against an explicit path. Split out so the cache
 /// behaviour is testable against a tempdir without touching the process-global
 /// `QONTINUI_CONFIG_DIR` (which would race every sibling test that reads real
 /// settings).
 fn read_settings_from_path(path: &std::path::Path) -> LoadedSettings {
     let unreadable = |error: String| {
-        error!("Settings unreadable — refusing to synthesize defaults: {error}");
         record_settings_fault(Some(SettingsFault {
             path: settings_path_for_display(),
             error: error.clone(),
             detected_at_unix: now_unix(),
         }));
         LoadedSettings {
-            settings: Settings::default(),
+            settings: placeholder(Some(path)),
             provenance: SettingsProvenance::Unreadable,
             error: Some(error),
         }
@@ -7049,11 +7138,11 @@ fn settings_mtime() -> Option<std::time::SystemTime> {
 /// the cache was built at; otherwise re-read from disk.
 ///
 /// **A non-authoritative read is never cached.** `load_settings_full` returns
-/// `Settings::default()` with `provenance = Unreadable` when the file exists
+/// a [`placeholder`] with `provenance = Unreadable` when the file exists
 /// but cannot be read or parsed — e.g. a concurrent atomic rename by another
 /// runner instance during our boot. Memoizing that would silently and
-/// permanently revert `share_terminal_output` to `true` for the life of a
-/// process that policy forbids restarting. So the defaults are returned for
+/// permanently turn `share_terminal_output` off for the life of a
+/// process that policy forbids restarting. So the placeholder is returned for
 /// this call only, and the next call retries; the surrounding code takes the
 /// same stance (`read_settings_from_disk` refuses to synthesize defaults;
 /// `update_settings` refuses to write on a non-authoritative base).
@@ -7082,8 +7171,8 @@ pub fn get_performance_settings() -> PerformanceSettings {
         });
     } else {
         error!(
-            "performance settings: settings.json unreadable ({}) — using built-in caps for this \
-             call WITHOUT caching them; will retry on the next read",
+            "performance settings: settings.json unreadable ({}) — using built-in caps and sharing \
+             no output for this call WITHOUT caching them; will retry on the next read",
             loaded.error.as_deref().unwrap_or("unknown error")
         );
     }
@@ -7496,6 +7585,20 @@ pub fn save_helper_tasks_settings(helper_tasks: HelperTasksSettings) -> Result<(
 /// Get the coord session sync consent flag (gate 1). Default true.
 pub fn get_coord_sync_enabled() -> bool {
     load_settings().coord_sync_enabled
+}
+
+/// [`get_coord_sync_enabled`] for the decision whether to send. While
+/// `settings.json` cannot be read, an "off" this process read last stays in
+/// force, and anything else is not known (`None`). Writes nothing.
+pub(crate) fn get_coord_sync_enabled_if_known() -> Option<bool> {
+    let loaded = read_settings_from_disk();
+    if loaded.is_authoritative() {
+        return Some(loaded.settings.coord_sync_enabled);
+    }
+    let path = resolve_settings_path().ok()?;
+    let cache = SETTINGS_CACHE.lock().ok()?;
+    let last_read = cache.get(&path)?.settings.coord_sync_enabled;
+    (!last_read).then_some(false)
 }
 
 /// Persist the coord session sync consent flag.
@@ -8179,11 +8282,8 @@ mod performance_settings_tests {
 
     /// Pinning is what makes the other modules' cache tests deterministic:
     /// a pin survives whatever `settings.json` says, so a test never depends
-    /// on the developer's real file. (The disk-read arm — including the
-    /// never-cache-a-non-authoritative-read rule — is deliberately NOT unit
-    /// tested: exercising it means letting `load_settings_full` touch the
-    /// operator's real settings dir, which it may WRITE to for the
-    /// tier/local_user_id migration.)
+    /// on the developer's real file. (The disk-read arm is tested against a
+    /// fixture directory in `unreadable_settings_tests`.)
     #[test]
     fn pinning_is_independent_of_disk() {
         let _guard = perf_test_lock();
@@ -8574,5 +8674,367 @@ mod acp_agents_setting_tests {
         let back: AiSettings =
             serde_json::from_value(serde_json::to_value(&parsed).unwrap()).unwrap();
         assert_eq!(back.acp_agents, parsed.acp_agents);
+    }
+}
+
+#[cfg(test)]
+mod unreadable_settings_tests {
+    //! While `settings.json` does not parse, a load returns the [`placeholder`]:
+    //! for the settings here the defaults are the open choice. Each test asks
+    //! the readable file too, as its control.
+    use super::*;
+    use crate::session::launch_spec::SessionPermissionSetting;
+    use crate::test_env::{isolated_ambient, IsolatedAmbient};
+    use std::collections::BTreeSet;
+
+    /// Write the saved file back without its last brace, so that it does not
+    /// parse. Returns the whole text. It is read once more before: a load that
+    /// completes the file writes it, and a write forgets what was read.
+    fn cut_short(amb: &IsolatedAmbient) -> String {
+        assert!(read_settings_from_disk().is_authoritative());
+        let whole = std::fs::read_to_string(amb.dir().join(SETTINGS_FILE)).unwrap();
+        amb.write_settings_json(whole.trim_end().strip_suffix('}').unwrap());
+        assert!(!read_settings_from_disk().is_authoritative());
+        whole
+    }
+
+    /// What the relay is told past the 2 s cache, which is process-wide and
+    /// outlives the fixture.
+    fn remote_attach_now() -> AcceptRemoteAttach {
+        *REMOTE_ATTACH_PREF_CACHE.lock().unwrap() = None;
+        let pref = get_remote_attach_preference();
+        *REMOTE_ATTACH_PREF_CACHE.lock().unwrap() = None;
+        pref
+    }
+
+    fn allow(tools: &[&str]) -> SessionPermissionSetting {
+        SessionPermissionSetting::AllowList {
+            tools: tools.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn remote_attach_is_off_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        for saved in [AcceptRemoteAttach::Off, AcceptRemoteAttach::Tenant] {
+            save_remote_attach_preference(saved).unwrap();
+            assert_eq!(remote_attach_now(), saved);
+            let whole = cut_short(&amb);
+            assert_eq!(remote_attach_now(), AcceptRemoteAttach::Off);
+            amb.write_settings_json(&whole);
+            assert_eq!(remote_attach_now(), saved, "readable again");
+        }
+    }
+
+    #[test]
+    fn the_last_read_session_permission_holds_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        save_claude_session_permission(allow(&["Read"])).unwrap();
+        assert_eq!(get_claude_session_permission(), allow(&["Read"]));
+        cut_short(&amb);
+        assert_eq!(get_claude_session_permission(), allow(&["Read"]));
+        // A save is refused then, and does not lose the posture.
+        assert!(save_claude_session_permission(allow(&["Bash"])).is_err());
+        assert_eq!(get_claude_session_permission(), allow(&["Read"]));
+        // The one known now comes before the last one read.
+        amb.write_settings_json(
+            r#"{"claude_session_permission":{"mode":"allow_list","tools":["Bash"]}}"#,
+        );
+        assert_eq!(get_claude_session_permission(), allow(&["Bash"]));
+    }
+
+    #[test]
+    fn nothing_is_pre_approved_before_a_session_permission_was_read() {
+        let amb = isolated_ambient();
+        let cut = r#"{"claude_session_permission":{"mode":"allow_list","tools":["Read"]}"#;
+        amb.write_settings_json(cut);
+        assert_eq!(get_claude_session_permission(), allow(&[]));
+        amb.write_settings_json(&format!("{cut}}}"));
+        assert_eq!(get_claude_session_permission(), allow(&["Read"]));
+    }
+
+    #[test]
+    fn the_last_read_security_settings_hold_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        let in_force = || serde_json::to_value(get_security_settings()).unwrap();
+        update_settings(|s| s.security.default_profile = "standard".to_string()).unwrap();
+        let saved = in_force();
+        assert_eq!(saved["default_profile"], "standard");
+        cut_short(&amb);
+        assert_eq!(in_force(), saved);
+    }
+
+    #[test]
+    fn security_is_strict_while_settings_are_unreadable_and_none_were_read() {
+        let amb = isolated_ambient();
+        let cut = r#"{"security":{"default_profile":"permissive","audit_retention_days":7}"#;
+        amb.write_settings_json(cut);
+        let strict = get_security_settings();
+        let policy = crate::security::PolicyEngine::resolve(None, &strict);
+        assert_eq!(policy.profile_name, "strict");
+        assert!(strict.audit_enabled);
+        assert!(strict.credential_proxy_enabled);
+        assert!(strict.network_proxy_enabled);
+        // The cleanups at start delete every event that is older.
+        assert!(strict.audit_retention_days >= 36_500);
+        amb.write_settings_json(&format!("{cut}}}"));
+        let saved = get_security_settings();
+        assert_eq!(saved.default_profile, "permissive");
+        assert_eq!(saved.audit_retention_days, 7);
+    }
+
+    #[test]
+    fn the_last_read_strict_path_mode_holds_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        for saved in [true, false] {
+            let file = serde_json::json!({"paths": {"strict_mode": saved}});
+            amb.write_settings_json(&file.to_string());
+            assert_eq!(get_path_settings().strict_mode, saved);
+            cut_short(&amb);
+            assert_eq!(get_path_settings().strict_mode, saved);
+        }
+    }
+
+    #[test]
+    fn paths_are_strict_while_settings_are_unreadable_and_none_were_read() {
+        let amb = isolated_ambient();
+        let cut = r#"{"paths":{"strict_mode":false}"#;
+        amb.write_settings_json(cut);
+        assert!(get_path_settings().strict_mode);
+        amb.write_settings_json(&format!("{cut}}}"));
+        assert!(!get_path_settings().strict_mode);
+    }
+
+    /// Whether a new terminal session declares its output as shared. Asked past
+    /// the process-wide cache, which may hold what another test pinned.
+    fn new_session_shares_output() -> bool {
+        let _pins = perf_test_lock();
+        let forget = || *performance_cache().write().unwrap() = None;
+        forget();
+        let new_session = crate::commands::terminal::coord_wiring::terminal_shell_intent;
+        let intent = new_session(None, "Terminal session", None, None, None, None, None);
+        forget();
+        intent.share_output
+    }
+
+    #[test]
+    fn no_output_is_shared_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        for saved in [false, true] {
+            update_settings(|s| s.performance.share_terminal_output = saved).unwrap();
+            assert_eq!(new_session_shares_output(), saved);
+            let whole = cut_short(&amb);
+            assert!(!new_session_shares_output(), "saved: {saved}");
+            amb.write_settings_json(&whole);
+            assert_eq!(new_session_shares_output(), saved, "readable again");
+        }
+    }
+
+    #[test]
+    fn no_git_operation_is_reported_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        // What `main.rs` installs as the reports' switch.
+        let reported = || load_settings().ai.git_op_federation_enabled;
+        for saved in [false, true] {
+            update_settings(|s| s.ai.git_op_federation_enabled = saved).unwrap();
+            assert_eq!(reported(), saved);
+            let whole = cut_short(&amb);
+            assert!(!reported(), "saved: {saved}");
+            amb.write_settings_json(&whole);
+            assert_eq!(reported(), saved, "readable again");
+        }
+    }
+
+    /// What the start of a release build takes as the server to send plans and
+    /// prompts to, once for the whole life of the process.
+    #[test]
+    fn no_web_server_is_configured_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        let server = || crate::api_config::persisted_input(&load_settings(), false);
+        for saved in [false, true] {
+            update_settings(|s| s.web_integration.enabled = saved).unwrap();
+            assert_eq!(server().is_some(), saved);
+            let whole = cut_short(&amb);
+            assert_eq!(server(), None, "saved: {saved}");
+            amb.write_settings_json(&whole);
+            assert_eq!(server().is_some(), saved, "readable again");
+        }
+    }
+
+    /// What the start of the runner asks, once, before it looks for phones.
+    #[test]
+    fn no_phone_is_looked_for_while_settings_are_unreadable() {
+        let amb = isolated_ambient();
+        let looked_for = || get_mobile_settings().lan_discovery_enabled;
+        for saved in [false, true] {
+            update_settings(|s| s.mobile.lan_discovery_enabled = saved).unwrap();
+            assert_eq!(looked_for(), saved);
+            let whole = cut_short(&amb);
+            assert!(!looked_for(), "saved: {saved}");
+            amb.write_settings_json(&whole);
+            assert_eq!(looked_for(), saved, "readable again");
+        }
+    }
+
+    /// The switches that are on by default and stay on in the [`placeholder`],
+    /// each with the reason why that does no harm.
+    const ON_IS_HARMLESS: &[(&str, &str)] = &[
+        // Its readers ask whether the file could be read.
+        (
+            "report_pressure_stops",
+            "the getter answers \"not known\", and then nothing is sent",
+        ),
+        (
+            "ai.claude_cli.runner_manages_cli_updates",
+            "the getter answers the value read last; if none was read, nothing is updated",
+        ),
+        (
+            "terminal.pty_holder",
+            "`terminal_settings_from` answers off",
+        ),
+        // No model is asked while the file cannot be read (`model_gateway::state`).
+        ("ai.ai_path_prediction_enabled", "asks a model"),
+        ("ai.compression.enabled", "asks a model"),
+        ("ai.retry.enabled", "asks a model again"),
+        ("ai.retry.jitter", "when a model is asked again"),
+        (
+            "ai.retry.feedback_injection",
+            "what a model is told when asked again",
+        ),
+        ("ai.routing.enabled", "which model is asked"),
+        (
+            "scripted_output.enabled",
+            "asks a model, or a model server on this computer",
+        ),
+        // Part of something that is off by default.
+        ("container.network_enabled", "part of `container.enabled`"),
+        ("restate.auto_download", "part of `restate.enabled`"),
+        (
+            "world_state_verifier.show_screenshot_evidence",
+            "part of `world_state_verifier.mode`",
+        ),
+        // Nothing leaves the computer and nothing is protected.
+        (
+            "coord_sync_default_on_applied",
+            "a marker of the loader, not a choice",
+        ),
+        ("auto_load_last_config", "loads the configuration used last"),
+        (
+            "auto_continue_ai_workflow",
+            "goes on with the user's own workflow",
+        ),
+        (
+            "include_summary_step_by_default",
+            "adds a step to new workflows",
+        ),
+        ("preflight_check_enabled", "on is the side that checks"),
+        ("session_guard.enabled", "on is the side that warns"),
+        (
+            "ai.claude_cli.auto_migrate_on_token_exhaustion",
+            "between the user's own accounts",
+        ),
+        (
+            "ai.claude_cli.auto_continue_after_migration",
+            "the user's own session",
+        ),
+        (
+            "ai.claude_cli.auto_continue_after_limit_reset",
+            "the user's own session",
+        ),
+        ("ai.interactive_sessions_enabled", "how a session is driven"),
+        (
+            "playwright.skip_web_server",
+            "expects a web server that runs already",
+        ),
+        (
+            "self_healing.action_caching_enabled",
+            "nothing in the runner acts on it",
+        ),
+        (
+            "self_healing.visual_validation_enabled",
+            "nothing in the runner acts on it",
+        ),
+        (
+            "accessibility.use_rust_accessibility",
+            "runs a step the user's workflow names",
+        ),
+        (
+            "log_sources.include_all_when_no_profile",
+            "the list of sources is empty then",
+        ),
+        (
+            "process_management.external_adoption_in_dev",
+            "off stops the other process",
+        ),
+        (
+            "process_management.health_restart_enabled",
+            "restarts the user's own process",
+        ),
+        (
+            "performance.prune_empty_auto_pages",
+            "removes pages the runner opened",
+        ),
+        (
+            "debug.enable_image_debug",
+            "pictures for the runner's own window and log",
+        ),
+    ];
+
+    /// The switches of `settings` that are on, by their path in the file.
+    fn on(settings: &Settings) -> BTreeSet<String> {
+        fn walk(path: &str, value: &serde_json::Value, on: &mut BTreeSet<String>) {
+            match value {
+                serde_json::Value::Bool(true) => {
+                    on.insert(path.trim_start_matches('.').to_string());
+                }
+                serde_json::Value::Object(fields) => {
+                    for (name, field) in fields {
+                        walk(&format!("{path}.{name}"), field, on);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut on = BTreeSet::new();
+        walk("", &serde_json::to_value(settings).unwrap(), &mut on);
+        on
+    }
+
+    /// A new switch that is on by default fails here until somebody decides:
+    /// closed in the [`placeholder`], or harmless and listed with the reason.
+    #[test]
+    fn a_switch_that_is_on_by_default_is_closed_or_listed() {
+        let empty_file: Settings = serde_json::from_str("{}").unwrap();
+        let by_default = &on(&Settings::default()) | &on(&empty_file);
+        let stand_in = on(&placeholder(None));
+        let closed: Vec<&String> = by_default.difference(&stand_in).collect();
+        assert_eq!(
+            closed,
+            [
+                "ai.git_op_federation_enabled",
+                "coord_sync_enabled",
+                "mobile.lan_discovery_enabled",
+                "performance.share_terminal_output",
+                "session_metadata_sync_enabled",
+                "web_integration.enabled",
+            ]
+        );
+        let still_on = &by_default & &stand_in;
+        let listed: BTreeSet<String> = ON_IS_HARMLESS
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
+        let unlisted: Vec<&String> = still_on.difference(&listed).collect();
+        assert!(
+            unlisted.is_empty(),
+            "on by default, and on while the file cannot be read: {unlisted:?}. Close it in \
+             `placeholder`, or list it with the reason why \"on\" does no harm then"
+        );
+        // The holder is on by default on Linux only.
+        let stale: Vec<&String> = listed
+            .difference(&still_on)
+            .filter(|name| *name != "terminal.pty_holder")
+            .collect();
+        assert!(stale.is_empty(), "listed without need: {stale:?}");
     }
 }

@@ -660,7 +660,8 @@ impl CoordSync {
                 status: Some(409),
                 detail: snippet(&msg),
             },
-            Err(_elapsed) => CoordRegistrationFailure {
+            // A `started` row is never kept, so this is the timeout.
+            Ok(PushOutcome::Kept) | Err(_) => CoordRegistrationFailure {
                 kind: "timeout",
                 status: None,
                 detail: format!(
@@ -1793,7 +1794,7 @@ struct ChainOutcome {
     usage_failed: Vec<((Uuid, i64), String)>,
 }
 
-/// Push one session's records in seq order.
+/// Push one session's records in seq order; a [`PushOutcome::Kept`] row waits.
 ///
 /// A non-best-effort failure stops THIS chain (seq order within a session is
 /// the contract). It trips the shared `abort` flag only when `trip_abort` is
@@ -1826,8 +1827,13 @@ async fn push_chain(
         keepalive: false,
         usage_failed: Vec::new(),
     };
+    // After one kept row the session's later chunks stay queued too, in order.
+    let mut keep_chunks = false;
 
     for rec in records {
+        if keep_chunks && rec.event_kind == SessionEventKind::OutputChunk.as_str() {
+            continue;
+        }
         if abort.load(Ordering::Relaxed) {
             // Another chain hit a transport failure while coord may be down —
             // do not add to the pile.
@@ -1835,6 +1841,7 @@ async fn push_chain(
             break;
         }
         match push_record(&inner, &rec).await {
+            PushOutcome::Kept => keep_chunks = true,
             PushOutcome::Acked => {
                 out.acked_by_coord = true;
                 out.succeeded.push((rec.session_id, rec.seq));
@@ -2890,6 +2897,9 @@ enum PushOutcome {
     /// is NOT a success: the refusal is recorded in the re-key ledger, from
     /// which the seam restores the local record and a later tick re-queues.
     Refused(String),
+    /// An output chunk while the user's choice is not known: it stays queued, and
+    /// the rows behind it that are no output chunks go on.
+    Kept,
 }
 
 /// The credential scope one outbox row is pushed under: the record's own
@@ -3001,8 +3011,12 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
     // counted, never held — so the backlog does not leave afterwards and a
     // later flip to `on` does not release it either. Evaluated in the OWNING
     // session's tenant scope, the same tenant whose credential the push uses.
+    // While the user's choice is not known a transcript chunk stays queued.
     if kind == "output_chunk" {
-        if let Some(flow) = output_chunk_egress_refusal(&rec.payload, scope.into()) {
+        if let Some((flow, keep)) = output_chunk_egress_refusal(&rec.payload, scope.into()) {
+            if keep {
+                return PushOutcome::Kept;
+            }
             OUTPUT_CHUNKS_DROPPED_EGRESS_OFF.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 session = %rec.session_id,
@@ -4938,7 +4952,8 @@ fn progress_body(payload: &JsonValue) -> JsonValue {
 /// per-flow tally is in `/health` `egress.<flow>.refused`.
 pub(crate) static OUTPUT_CHUNKS_DROPPED_EGRESS_OFF: AtomicU64 = AtomicU64::new(0);
 
-/// The egress flow that refuses this output chunk right now, if any.
+/// The egress flow that refuses this output chunk right now, if any, and
+/// whether the chunk is to be kept because the user's choice is not known.
 ///
 /// Stream `pty` is terminal streaming; every other stream — `transcript`, and
 /// an absent stream, which [`output_chunk_body`] defaults to `transcript` — is
@@ -4946,27 +4961,26 @@ pub(crate) static OUTPUT_CHUNKS_DROPPED_EGRESS_OFF: AtomicU64 = AtomicU64::new(0
 fn output_chunk_egress_refusal(
     payload: &JsonValue,
     scope: crate::egress::SessionScope,
-) -> Option<crate::egress::Flow> {
+) -> Option<(crate::egress::Flow, bool)> {
     use crate::egress::Flow;
     let stream = payload
         .get("stream")
         .and_then(|v| v.as_str())
         .unwrap_or(crate::session::transcript_emitter::TRANSCRIPT_STREAM);
-    let (flow, allowed) = if stream == PTY_STREAM {
+    let (flow, allowed, keep) = if stream == PTY_STREAM {
         (
             Flow::TerminalStream,
             crate::egress::permit_or_count_session(Flow::TerminalStream, scope),
+            false,
         )
     } else {
         // Counted as an egress refusal only when the TENANT switch refused; a
         // user who turned their own consent off is not the switch's doing.
         crate::egress::permit_or_count_session(Flow::TranscriptSync, scope);
-        (
-            Flow::TranscriptSync,
-            crate::egress::transcript_sync_gate_session(scope).is_open(),
-        )
+        let gate = crate::egress::transcript_sync_gate_session(scope);
+        (Flow::TranscriptSync, gate.is_open(), gate.may_queue())
     };
-    (!allowed).then_some(flow)
+    (!allowed).then_some((flow, keep))
 }
 
 /// The `stream` value of raw terminal output on `POST /sessions/:id/output`
@@ -6622,6 +6636,9 @@ mod tests {
     // The `lifecycle_event` kind's:
     // `session/coord_sync/tests/lifecycle_event_drain_tests.rs`.
     mod lifecycle_event_drain_tests;
+    // Queued session text while `settings.json` cannot be read:
+    // `session/coord_sync/tests/settings_unreadable_drain_tests.rs`.
+    mod settings_unreadable_drain_tests;
     /// Drain one `session_run` row into a fake coord whose
     /// `/coord/session-runs` answers `status`; returns the POSTed bodies once
     /// the row is ACKed (removed from the outbox).
@@ -13883,11 +13900,11 @@ pub(crate) mod egress_tests {
                 &json!({"stream": "pty"}),
                 crate::egress::SessionScope::DeviceDefault
             ),
-            Some(Flow::TerminalStream)
+            Some((Flow::TerminalStream, false))
         );
         assert_eq!(
             output_chunk_egress_refusal(&json!({}), crate::egress::SessionScope::DeviceDefault),
-            Some(Flow::TranscriptSync),
+            Some((Flow::TranscriptSync, false)),
             "an absent stream is a transcript chunk"
         );
         let src = include_str!("coord_sync.rs");
@@ -13924,7 +13941,7 @@ pub(crate) mod egress_tests {
             gated.matches("if ").count(),
             2,
             "the output_chunk `if` must be the gate enclosing the check (it and \
-             the `if let Some(flow)` around the call, nothing else)"
+             the `if let Some((flow, keep))` around the call, nothing else)"
         );
     }
 }

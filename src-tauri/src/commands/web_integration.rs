@@ -360,9 +360,9 @@ pub async fn apply_web_integration_settings(
 ) -> Result<(), String> {
     let normalized = normalize_for_compare(&settings);
 
-    // Early-out when nothing changed.
+    // Early-out when nothing changed. That is not known while the file cannot be read.
     let previous = settings::load_settings().web_integration.clone();
-    if normalize_for_compare(&previous) == normalized {
+    if settings::settings_fault().is_none() && normalize_for_compare(&previous) == normalized {
         info!("apply_web_integration_settings: no-op (values unchanged)");
         return Ok(());
     }
@@ -1699,5 +1699,28 @@ mod tenant_bindings_event_tests {
             !apply.contains("WEB_INTEGRATION_CHANGED_EVENT"),
             "apply_web_integration_settings must not emit the event directly"
         );
+    }
+}
+
+#[cfg(test)]
+mod unreadable_settings_tests {
+    use super::*;
+
+    /// While the file cannot be read the page shows stand-ins. A save of just
+    /// these values stores nothing, so it must not be answered as done.
+    #[tokio::test]
+    async fn a_save_of_the_stand_ins_is_refused_while_settings_are_unreadable() {
+        let amb = crate::test_env::isolated_ambient();
+        let state = AppState::new_for_test();
+        let shown = || settings::load_settings().web_integration;
+
+        settings::update_settings(|s| s.web_integration.enabled = false).unwrap();
+        let saved = apply_web_integration_settings(&state, shown()).await;
+        assert_eq!(saved, Ok(()), "readable: nothing has changed");
+
+        amb.write_settings_json("{");
+        let refused = apply_web_integration_settings(&state, shown()).await;
+        let reason = refused.expect_err("nothing was stored");
+        assert!(reason.contains("failed to save settings"), "{reason}");
     }
 }

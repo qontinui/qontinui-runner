@@ -1376,7 +1376,10 @@ pub(crate) fn transcript_sync_gate_session_verdict(
 ) -> (TranscriptGate, EgressVerdict) {
     let tenant = permit_session(Flow::TranscriptSync, scope);
     (
-        transcript_gate_with(tenant.allowed, crate::settings::get_coord_sync_enabled),
+        transcript_gate_with(
+            tenant.allowed,
+            crate::settings::get_coord_sync_enabled_if_known,
+        ),
         tenant,
     )
 }
@@ -1393,6 +1396,9 @@ pub(crate) enum TranscriptGate {
     Open,
     /// The user's own `coord_sync_enabled` toggle is off.
     UserConsentOff,
+    /// `settings.json` cannot be read, and it did not say "off" when it was read
+    /// last. Nothing is sent; the transcript sync keeps what an "off" drops.
+    UserConsentUnknown,
     /// The tenant's `egress_transcript_sync` switch is off (or UNKNOWN).
     TenantSwitchOff,
 }
@@ -1401,21 +1407,27 @@ impl TranscriptGate {
     pub(crate) const fn is_open(self) -> bool {
         matches!(self, TranscriptGate::Open)
     }
+
+    /// Whether text may be queued here. The queue's sender asks the gate again.
+    pub(crate) const fn may_queue(self) -> bool {
+        matches!(self, Self::Open | Self::UserConsentUnknown)
+    }
 }
 
 /// The gate from its two halves. PURE apart from the injected read. The
 /// tenant switch is read first: it is lock-only, and when it is off the
-/// settings read is skipped.
+/// settings read is skipped. `None` = the user's choice is not known.
 pub(crate) fn transcript_gate_with(
     tenant_allowed: bool,
-    user_consent: impl FnOnce() -> bool,
+    user_consent: impl FnOnce() -> Option<bool>,
 ) -> TranscriptGate {
     if !tenant_allowed {
-        TranscriptGate::TenantSwitchOff
-    } else if !user_consent() {
-        TranscriptGate::UserConsentOff
-    } else {
-        TranscriptGate::Open
+        return TranscriptGate::TenantSwitchOff;
+    }
+    match user_consent() {
+        Some(true) => TranscriptGate::Open,
+        Some(false) => TranscriptGate::UserConsentOff,
+        None => TranscriptGate::UserConsentUnknown,
     }
 }
 
@@ -1428,7 +1440,7 @@ pub(crate) fn transcript_gate_with(
 pub(crate) fn transcript_sync_gate_for(tenant: Option<Uuid>) -> TranscriptGate {
     transcript_gate_with(
         permit_for(Flow::TranscriptSync, tenant).allowed,
-        crate::settings::get_coord_sync_enabled,
+        crate::settings::get_coord_sync_enabled_if_known,
     )
 }
 
@@ -1440,7 +1452,8 @@ pub(crate) fn transcript_sync_permitted() -> bool {
 /// [`transcript_sync_permitted`] over an injected user-consent read, so tests
 /// drive both halves without touching the machine's `settings.json`.
 pub(crate) fn transcript_sync_permitted_with(user_consent: impl FnOnce() -> bool) -> bool {
-    transcript_gate_with(permit(Flow::TranscriptSync).allowed, user_consent).is_open()
+    let allowed = permit(Flow::TranscriptSync).allowed;
+    transcript_gate_with(allowed, || Some(user_consent())).is_open()
 }
 
 /// Telemetry's boot decision: the verdict now, recorded so `/health` can say
@@ -2231,14 +2244,57 @@ mod tests {
 
     #[test]
     fn the_transcript_gate_names_which_half_closed_it() {
-        assert_eq!(transcript_gate_with(true, || true), TranscriptGate::Open);
         assert_eq!(
-            transcript_gate_with(true, || false),
+            transcript_gate_with(true, || Some(true)),
+            TranscriptGate::Open
+        );
+        assert_eq!(
+            transcript_gate_with(true, || Some(false)),
             TranscriptGate::UserConsentOff
         );
         assert_eq!(
-            transcript_gate_with(false, || true),
+            transcript_gate_with(true, || None),
+            TranscriptGate::UserConsentUnknown
+        );
+        assert_eq!(
+            transcript_gate_with(false, || Some(true)),
             TranscriptGate::TenantSwitchOff
+        );
+    }
+
+    /// A saved "off" stays in force when `settings.json` can no longer be read:
+    /// the switch is closed until the user's choice is known again.
+    #[test]
+    fn an_unreadable_settings_file_closes_the_transcript_switch() {
+        let amb = crate::test_env::isolated_ambient();
+        let _tenant_on = test_support::pin(Flow::TranscriptSync, Level::On);
+        let answers = || {
+            [
+                transcript_sync_permitted(),
+                transcript_sync_gate_for(None).is_open(),
+                transcript_sync_gate_session(SessionScope::DeviceDefault).is_open(),
+            ]
+        };
+
+        amb.write_settings_json(
+            r#"{"coord_sync_enabled":false,"coord_sync_default_on_applied":true}"#,
+        );
+        assert_eq!(answers(), [false; 3], "the saved choice is off");
+
+        let cut = r#"{"coord_sync_enabled":false,"coord_sync_def"#;
+        amb.write_settings_json(cut);
+        assert_eq!(answers(), [false; 3], "the saved choice stays");
+
+        amb.write_settings_json(
+            r#"{"coord_sync_enabled":true,"coord_sync_default_on_applied":true}"#,
+        );
+        assert_eq!(answers(), [true; 3], "the choice is known again, and on");
+
+        amb.write_settings_json(cut);
+        assert_eq!(
+            answers(),
+            [false; 3],
+            "an \"on\" may have been changed since"
         );
     }
 

@@ -348,7 +348,7 @@ impl MemoryJobPoller {
             self.warned_consent_off.call_once(|| {
                 self.consent_warns.fetch_add(1, Ordering::Relaxed);
                 warn!(
-                    "memory_jobs: coord_sync_enabled is false — job poller idle \
+                    "memory_jobs: coord_sync_enabled is false or not known — job poller idle \
                      (no jobs will be claimed). Enable it in Settings, or write it \
                      into this instance's settings.json."
                 );

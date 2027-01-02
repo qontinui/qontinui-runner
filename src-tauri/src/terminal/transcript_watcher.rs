@@ -1894,6 +1894,18 @@ async fn hand_batch_to_tailer(
             );
         }
     }
+    // The user's choice is not known: a later batch carries this one.
+    if verdict == Admit::Held {
+        let (t, sid, p) = (t.clone(), session_id.to_string(), path.to_path_buf());
+        let n = bytes.len();
+        if let Err(e) = spawn_blocking_tracked(move || t.hold_batch(&sid, &p, file_start, n)).await
+        {
+            warn!(
+                "transcript_watcher: holding a batch for {} failed to run: {}",
+                session_id, e
+            );
+        }
+    }
     if verdict == Admit::Emit && !t.try_emit_batch(session_id, path, file_start, bytes, truncated) {
         let (t, sid, p, b) = (
             t.clone(),
@@ -2627,6 +2639,67 @@ mod tests {
         );
         assert_eq!(fx.tailer.coverage().sidechain_heartbeats, 0);
         assert!(sidechain.is_some_and(|sc| sc.owner_is_workflow));
+    }
+
+    /// A batch handed over while `settings.json` cannot be read is neither sent
+    /// nor stepped over: it goes with the session's next batch once the file
+    /// says "on".
+    #[tokio::test]
+    async fn a_batch_handed_over_while_the_settings_are_unreadable_goes_with_the_next_one() {
+        use crate::egress::test_support::pin;
+        use crate::egress::{Flow, Level};
+        use base64::Engine as _;
+        let ambient = crate::test_env::isolated_ambient();
+        let _tenant_on = pin(Flow::TranscriptSync, Level::On);
+        let fx = sidechain_fixture("");
+        let coord = registered(|| {
+            fx.registrar
+                .register_sniffed_session(&fx.parent, "Terminal 1", None)
+        });
+        let sent = || -> String {
+            fx.outbox
+                .pending()
+                .unwrap()
+                .iter()
+                .filter(|r| r.session_id == coord && r.event_kind == "output_chunk")
+                .map(|r| {
+                    let text = r.payload["payload_b64"].as_str().unwrap();
+                    let text = base64::engine::general_purpose::STANDARD
+                        .decode(text)
+                        .unwrap();
+                    String::from_utf8(text).unwrap()
+                })
+                .collect()
+        };
+
+        // A saved "off" with its end missing, then a repaired file.
+        for (settings, line, arrived) in [
+            (
+                r#"{"coord_sync_enabled":false,"coord_sync_def"#,
+                ASSISTANT_LINE,
+                String::new(),
+            ),
+            (
+                r#"{"coord_sync_enabled":true,"coord_sync_default_on_applied":true}"#,
+                USER_LINE,
+                format!("{ASSISTANT_LINE}{USER_LINE}"),
+            ),
+        ] {
+            ambient.write_settings_json(settings);
+            let (bytes, truncated, file_start) =
+                tailed_append(&fx.parent_path, TailStart::Eof, line).await;
+            hand_batch_to_tailer(
+                &fx.tailer,
+                &fx.parent,
+                &fx.parent_path,
+                None,
+                file_start,
+                &bytes,
+                truncated,
+            )
+            .await;
+            assert_eq!(sent(), arrived, "with {settings}");
+        }
     }
 
     // ── Step 6 judges the file's head, not a restarted tail's first batch

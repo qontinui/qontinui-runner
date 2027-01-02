@@ -1356,6 +1356,7 @@ pub(crate) struct TranscriptBindEnv {
 /// - `403 {"error":"tenant_unresolvable"}` — the nonce's tenant is not knowable
 /// - `403 {"error":"not_caller_session","detail":…}` — the session is not the caller's; the `detail` names the evidence that is missing (step 3)
 /// - `409 {"error":"sync_disabled"}` — the user's own transcript-sync toggle is off; nothing written
+/// - `409 {"error":"settings_unreadable"}` — `settings.json` cannot be read, so the user's choice is not known; nothing written
 /// - `409 {"error":"egress_off","flow":"transcript_sync"}` — the tenant's `egress_transcript_sync` switch is off; nothing written
 /// - `409 {"error":"registration_disabled"}` — the registrar declined the binding
 /// - `409 {"error":"coord_session_in_use"}` — the id to adopt is bound to another session
@@ -1684,6 +1685,17 @@ pub(crate) async fn transcript_bind_core(
                 Some(
                     "transcript sync is off on this runner (the user's AI content sync toggle \
                      is off); nothing was bound or written"
+                        .to_string(),
+                ),
+            );
+        }
+        crate::egress::TranscriptGate::UserConsentUnknown => {
+            return bind_error(
+                StatusCode::CONFLICT,
+                "settings_unreadable",
+                Some(
+                    "this runner's settings.json cannot be read, so whether transcript sync is \
+                     on is not known; nothing was bound or written"
                         .to_string(),
                 ),
             );
@@ -2966,6 +2978,7 @@ mod tests {
                 "sessions_unbound",
                 "unbound_session_ids",
                 "appends_emitted",
+                "appends_held_choice_unknown",
                 "transcript_holes",
                 "held_batches",
                 "sidechain_heartbeats",
@@ -3195,6 +3208,41 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(v["error"], "sync_disabled");
             assert!(outbox.pending().unwrap().is_empty());
+        }
+
+        /// While `settings.json` cannot be read the production route names that,
+        /// and binds and writes nothing. The control: the same request binds
+        /// once the file says "on".
+        #[tokio::test]
+        async fn unreadable_settings_refuse_the_bind_under_their_own_name() {
+            use crate::session::session_lifecycle_store::SessionLifecycleStore;
+            let amb = crate::test_env::isolated_ambient();
+            let _tenant_on = route_machine(&amb);
+            let (key, wd) = shared_cwd_key(amb.dir());
+            let state_dir = amb.dir().join("state");
+            let csid = uuid::Uuid::new_v4().to_string();
+            let watched = vec![config_with(&state_dir, &csid, &wd)];
+            let (t, outbox) = tailer(&state_dir);
+            let store = Arc::new(
+                SessionLifecycleStore::open(state_dir.join("terminal-sessions.json")).unwrap(),
+            );
+
+            // A saved "off" with its end missing.
+            amb.write_settings_json(r#"{"coord_sync_enabled":false,"coord_sync_def"#);
+            let (status, v) =
+                call_route(&t, Some(&store), &watched, &bearer(&key), &body(&csid)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{v}");
+            assert_eq!(v["error"], "settings_unreadable");
+            let detail = v["detail"].as_str().unwrap();
+            assert!(detail.contains("settings.json cannot be read"), "{detail}");
+            assert!(outbox.pending().unwrap().is_empty());
+
+            amb.write_settings_json(
+                r#"{"coord_sync_enabled":true,"coord_sync_default_on_applied":true}"#,
+            );
+            let (status, v) =
+                call_route(&t, Some(&store), &watched, &bearer(&key), &body(&csid)).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
         }
 
         /// M1: the TENANT's switch off answers 409 `egress_off`, asks the gate

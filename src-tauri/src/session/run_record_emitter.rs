@@ -1204,10 +1204,12 @@ impl RunRecordEmitter {
     /// Boot sweep: end every agentic run a previous process left open. Called
     /// once at startup, after the emitter is installed.
     pub fn end_previous_process_agentic_runs(&self) {
+        // The runs end in the ledger whether or not rows may go out, as in `agentic_end`.
+        let ended = self.ledger.end_previous_process_runs(process_boot_ms());
         if !(self.gate)() {
             return;
         }
-        for (ccsid, run) in self.ledger.end_previous_process_runs(process_boot_ms()) {
+        for (ccsid, run) in ended {
             self.emit_snapshot(&agentic_snapshot(&ccsid, &run, None), RunEvent::End);
         }
     }
@@ -1982,6 +1984,63 @@ pub(crate) mod tests {
         assert_eq!(swept[0]["ended_at"], "2023-11-14T22:13:20.000Z");
         // The current run (this process's) is untouched by the sweep.
         assert!(em.ledger.get(SID).unwrap().closed_at.is_none());
+    }
+
+    /// A start without consent reports no end, but the runs do end in the
+    /// ledger. What the session does after that is not part of them.
+    #[test]
+    fn the_boot_sweep_ends_the_ledger_runs_without_consent_too() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("agentic.json");
+        let left_open = json!({
+            SID: {"seq": 1, "openedAt": 1_700_000_000_000_i64, "lastSeenAt": 1_700_000_060_000_i64}
+        });
+        std::fs::write(&path, left_open.to_string()).unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let consent = Arc::new(AtomicBool::new(false));
+        let asked = consent.clone();
+        let em = RunRecordEmitter::with_parts(
+            outbox.clone(),
+            Uuid::new_v4(),
+            Box::new(|_t: &str| None),
+            Box::new(move || asked.load(Relaxed)),
+            AgenticRunLedger::open(Some(path)),
+        );
+        em.end_previous_process_agentic_runs();
+        em.agentic_touch(SID);
+        consent.store(true, Relaxed);
+        em.agentic_end(SID, None);
+        assert!(bodies(&outbox).is_empty());
+        assert_eq!(
+            em.ledger.get(SID).unwrap().closed_at,
+            Some(1_700_000_060_000),
+            "its last activity before this process"
+        );
+    }
+
+    /// Through the production gate. With the defaults in place of a file that
+    /// does not parse, the row would be queued.
+    #[test]
+    fn unreadable_settings_queue_no_run() {
+        let amb = crate::test_env::isolated_ambient();
+        let outbox = Arc::new(OutboxWriter::open(amb.dir().join("outbox.jsonl")).unwrap());
+        let em = RunRecordEmitter::new(outbox.clone(), Uuid::new_v4(), Box::new(|_: &str| None));
+        let mut r = rec(SID);
+        begin_run_if_due(&mut r);
+
+        // A saved "off" whose last brace is missing.
+        amb.write_settings_json(
+            r#"{"coord_sync_default_on_applied":true,"session_metadata_sync_enabled":false"#,
+        );
+        em.emit(&r, RunEvent::Start);
+        assert!(bodies(&outbox).is_empty());
+
+        amb.write_settings_json(
+            r#"{"coord_sync_default_on_applied":true,"session_metadata_sync_enabled":true}"#,
+        );
+        em.emit(&r, RunEvent::Start);
+        assert_eq!(bodies(&outbox).len(), 1, "readable, and on");
     }
 
     #[test]

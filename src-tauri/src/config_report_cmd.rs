@@ -165,7 +165,7 @@ pub(crate) fn api_base_url_reading(
 /// its remediation is "go find a better vantage point". All three provenance
 /// arms are the opposite of that: the layer WAS read, and the answer is a fact
 /// about this machine. `unreadable` in particular is the most actionable reading
-/// the row can produce — the fix is to repair or move that file — and burying it
+/// the row can produce — the fix is to repair that file — and burying it
 /// in an `Unknown` reason would dress a machine fault up as an observer
 /// limitation. Same call layer 9 makes for an empty cache and layer 11 for "no
 /// account".
@@ -259,7 +259,7 @@ pub(crate) fn settings_struct_reading(
             "the file or its directory EXISTS and could NOT be read or parsed ({}). The \
              `Settings` this runner is acting on is a DEFAULT PLACEHOLDER — `tier`, \
              `web_integration.runner_token`, `setup_completed`, `qontinui_user_id` and the sync \
-             toggles are NOT the user's values. Repair or move that file; nothing here is a \
+             toggles are NOT the user's values. Repair that file; nothing here is a \
              fallback worth acting on",
             error
                 .map(
@@ -3933,10 +3933,10 @@ mod tests {
     /// layer 3's arm test spells out.
     ///
     /// The three arms are not interchangeable and the test says why for each:
-    /// `fresh_install` and `unreadable` BOTH ship a `Settings::default()`, and
-    /// the only thing separating "defaults are correct, there was nothing to
-    /// load" from "defaults are a placeholder standing in for the user's real
-    /// identity fields" is this row.
+    /// `fresh_install` ships the defaults and `unreadable` a stand-in made from
+    /// them, and the only thing separating "defaults are correct, there was
+    /// nothing to load" from "defaults are a placeholder standing in for the
+    /// user's real identity fields" is this row.
     #[test]
     fn config_report_settings_struct_reading_covers_every_provenance_arm() {
         use crate::settings::SettingsProvenance;

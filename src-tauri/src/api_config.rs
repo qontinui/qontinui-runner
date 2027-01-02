@@ -374,7 +374,7 @@ fn warn_persisted_loopback_rejected(rejected: &str, used: &str) {
 /// the I/O (env vars + `load_settings()`). `load_settings()` reads env + the
 /// JSON file directly and does NOT call back into `get_api_base_url()`, so
 /// there is no recursion; an absent/unparseable settings file yields
-/// `Settings::default()`, whose `backend_url` == the build default, collapsing
+/// the defaults or their stand-in, whose `backend_url` == the build default, collapsing
 /// step 3 into step 4.
 ///
 /// The ~70 call sites of this function want a URL to dial, not provenance, so

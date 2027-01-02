@@ -32,7 +32,9 @@
 //!    with a reachable off-switch, not off-by-default) — an existing
 //!    settings.json that already wrote an explicit `false` keeps it.
 //!    Checked before anything is written: with the toggle off, no outbox
-//!    entry is created and nothing leaves the machine.
+//!    entry is created and nothing leaves the machine. While `settings.json`
+//!    cannot be read and did not say "off" when it was read last, the entry is
+//!    created, and the outbox drain keeps it until the file can be read.
 //! 2. **Per-tenant** — checked HERE, at the source, before anything is
 //!    written: the tenant's `egress_transcript_sync` fleet-policy switch
 //!    (plan `2026-10-10-spec-front-end-phase-9-generic-boundary` Phase 6,
@@ -509,7 +511,8 @@ impl TranscriptEmitter {
     /// `Settings.coord_sync_enabled` and the tenant's `egress_transcript_sync`,
     /// via [`crate::egress::transcript_sync_permitted`]) are checked first —
     /// when either is off, this returns before any allocation or I/O and
-    /// nothing leaves the machine.
+    /// nothing leaves the machine. While the user's choice is not known the
+    /// block is queued, and the outbox drain keeps it.
     /// Never fails the caller: all errors are logged and swallowed.
     ///
     /// **The parameter is the `claude_session_id`, for BOTH planes.** The
@@ -524,7 +527,7 @@ impl TranscriptEmitter {
         if !crate::egress::transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(
             self.registrar.recorded_tenant(session_key),
         ))
-        .is_open()
+        .may_queue()
         {
             return;
         }

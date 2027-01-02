@@ -2086,4 +2086,39 @@ mod fake_coord {
         assert!(!paths.is_empty());
         assert!(paths.iter().all(|p| *p == route), "{paths:?}");
     }
+
+    /// While `settings.json` cannot be read, a saved "off" is not known:
+    /// `flush()` posts nothing and keeps the queue. The repaired file's "off"
+    /// then empties it. Shares the global emitter as the test above does.
+    #[tokio::test]
+    async fn flush_posts_nothing_while_the_settings_are_unreadable() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_machine_json(
+            r#"{"device_id":"55555555-5555-5555-5555-555555555555","hostname":"fixture-host"}"#,
+        );
+        let rec = Arc::new(TokMutex::new(Recorder::default()));
+        let base = spawn(rec.clone()).await;
+        std::env::set_var("COORD_HTTP_URL", &base);
+        // What the switch's cache holds when the file is broken at the start.
+        set_enabled(true);
+        let id = format!("flush-unreadable-{}", uuid::Uuid::new_v4());
+        lock_emitter().push(event(&id));
+
+        let cut = r#"{"report_pressure_stops":false"#;
+        amb.write_settings_json(cut);
+        assert_eq!(
+            qontinui_runner_lib::profiles::connected_coord_base(),
+            Some(base),
+            "precondition: coord is configured all the same"
+        );
+        flush().await;
+        assert!(rec.lock().await.paths.is_empty(), "nothing is posted");
+        assert!(lock_emitter().holds(&id), "the event waits");
+
+        amb.write_settings_json(&format!("{cut}}}"));
+        flush().await;
+        assert!(rec.lock().await.paths.is_empty(), "the saved \"off\" holds");
+        assert!(!lock_emitter().holds(&id), "and drops what was queued");
+        set_enabled(true);
+    }
 }
