@@ -48,7 +48,7 @@ export function TutorialsSettings() {
         id: "start-tutorial",
         label: "Start Tutorial",
         description:
-          "Open a tutorial where it was left, and the page it is about. Ids come from list-tutorials.",
+          "Open a tutorial where it was left, or at its first step when it is completed, and the page it is about. Ids come from list-tutorials.",
         paramSchema: TUTORIAL_ID_SCHEMA,
         // `write` — shows the tutorial, may change the page, and stores that it
         // was started. Closing it puts nothing else at stake.
@@ -57,7 +57,9 @@ export function TutorialsSettings() {
           const id = textArg(args, "tutorialId");
           const tutorial = getTutorialById(id);
           if (!tutorial) throw new Error(`no tutorial with id "${id}"`);
-          openTutorial(tutorial);
+          // As the card's buttons: Resume while it is in progress, Review Again once completed.
+          if (isCompleted(id) && !isInProgress(id)) restartTutorial(tutorial);
+          else openTutorial(tutorial);
           return { tutorialId: tutorial.id };
         }),
       },

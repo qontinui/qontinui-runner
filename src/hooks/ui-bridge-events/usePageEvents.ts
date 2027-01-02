@@ -407,7 +407,8 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
               };
             });
 
-            // Optionally perform an action on a matched element
+            // Optionally perform an action on a matched element. The click scrolls
+            // its target into view, so the rects above are from before it.
             if (selectorAction === "click") {
               const targetIdx = typeof selectorIndex === "number" ? selectorIndex : 0;
               const target = elements[targetIdx] as HTMLElement | undefined;

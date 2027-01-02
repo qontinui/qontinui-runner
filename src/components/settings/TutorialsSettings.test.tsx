@@ -138,6 +138,22 @@ describe("Settings → Tutorials", () => {
     expect(context.isTutorialCompleted("getting-started")).toBe(true);
   });
 
+  it("reviews a completed tutorial from its first step by its UI Bridge action too", () => {
+    const startByAction = () =>
+      act(() => void action("start-tutorial").handler({ tutorialId: "getting-started" }));
+    startByAction();
+    act(() => context.goToStep(2));
+    act(() => context.closeTutorial());
+    startByAction();
+    expect(context.currentStepIndex).toBe(2);
+
+    act(() => context.goToStep(context.currentTutorial!.steps.length - 1));
+    act(() => context.completeTutorial());
+    startByAction();
+    expect(running()).toBe("getting-started");
+    expect(context.currentStepIndex).toBe(0);
+  });
+
   it("starts a tutorial by its UI Bridge action, and refuses an unknown id", () => {
     act(() => void action("start-tutorial").handler({ tutorialId: "action-plan" }));
     expect(running()).toBe("action-plan");

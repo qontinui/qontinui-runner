@@ -41,10 +41,11 @@ function tagName(tag: string | undefined): string | undefined {
 export type ClickPosition = { x: number; y: number };
 
 /**
- * The clicker of every relay click request, `query_selector`'s included: scroll the target into
- * view, then send the SDK's shared primary-click sequence (pointer + mouse
- * events, focus, `click`) at `position`. `primaryClickSyncAt` does not scroll,
- * so the scroll stays here, before the click reads the target's box. A native
+ * The clicker of every relay click request, `query_selector`'s included: scroll
+ * the target into view, then send the SDK's shared primary-click sequence
+ * (pointer + mouse events, focus, `click`) at `position`.
+ * `primaryClickSyncAt` does not scroll, so the scroll stays here, before the
+ * click reads the target's box. A native
  * `el.click()` fired no pointer events and carried no point, so a canvas or
  * pointer-driven handler never saw the click. It also ran outside the SDK's
  * dispatch scope, which is what marks a click as not a person's.
