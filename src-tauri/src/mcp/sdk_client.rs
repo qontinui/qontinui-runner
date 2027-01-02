@@ -2739,7 +2739,8 @@ async fn app_version_for(state: &Arc<ApiState>, app_id: &str) -> Option<String> 
 /// edge. A filtered snapshot (`withDisabledOnly`, `recency`, …) is not the
 /// page's configuration, so it records nothing. The body is shared with the
 /// response (`Arc`), never deep-copied; the worker reads through the SDK's
-/// `{success, data}` envelope itself.
+/// `{success, data}` envelope itself. `requested_at` is when the snapshot's
+/// request began: what it shows is no newer than that.
 fn record_journey_snapshot(
     state: &Arc<ApiState>,
     app_id: &str,
@@ -2747,6 +2748,7 @@ fn record_journey_snapshot(
     app_version: Option<String>,
     body: &Arc<serde_json::Value>,
     filtered: bool,
+    requested_at: std::time::Instant,
 ) {
     if filtered || body.get("success") == Some(&serde_json::Value::Bool(false)) {
         return;
@@ -2756,6 +2758,7 @@ fn record_journey_snapshot(
         crate::journey::cursor::CursorKey::new(app_id, scope),
         app_version,
         Arc::clone(body),
+        requested_at,
     );
 }
 
@@ -3179,6 +3182,9 @@ pub(crate) async fn handle_snapshot(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
+    // Before any dispatch: a held navigation is closed only by a snapshot whose
+    // request began after it.
+    let requested_at = std::time::Instant::now();
     // Phase 1 wrapper framework: if the active app registered via WebSocket,
     // dispatch getControlSnapshot over its socket.
     //
@@ -3260,7 +3266,15 @@ pub(crate) async fn handle_snapshot(
             Ok(data) => {
                 let version = app_version_for(&state, app_id).await;
                 let data = Arc::new(data);
-                record_journey_snapshot(&state, app_id, tab_id, version, &data, filtered);
+                record_journey_snapshot(
+                    &state,
+                    app_id,
+                    tab_id,
+                    version,
+                    &data,
+                    filtered,
+                    requested_at,
+                );
                 let labelled = SourceLabelledSnapshot {
                     body: data,
                     source: SnapshotSource::SdkApp,
@@ -3285,7 +3299,15 @@ pub(crate) async fn handle_snapshot(
         Ok(data) => {
             let data = Arc::new(data);
             if let Some((app_id, version)) = active_app {
-                record_journey_snapshot(&state, &app_id, tab_id, version, &data, filtered);
+                record_journey_snapshot(
+                    &state,
+                    &app_id,
+                    tab_id,
+                    version,
+                    &data,
+                    filtered,
+                    requested_at,
+                );
             }
             let labelled = SourceLabelledSnapshot {
                 body: data,
@@ -3313,6 +3335,7 @@ pub(crate) async fn handle_snapshot(
                         None,
                         &body,
                         false,
+                        requested_at,
                     );
                     let labelled = SourceLabelledSnapshot {
                         body,
@@ -4374,7 +4397,9 @@ async fn handle_page_refresh(
     let scope =
         crate::journey::capture::sdk_request_scope(&journey_query, body.as_ref().map(|b| &b.0));
     let response = handle_page_refresh_dispatch(State(Arc::clone(&state)), body).await;
-    crate::journey::capture::record_sdk_result(
+    // The relay answers `executed: false` before the page reloads, so the edge
+    // waits for a snapshot taken after it.
+    crate::journey::capture::record_sdk_navigation_result(
         &state,
         active_app,
         scope.as_deref(),
@@ -4384,6 +4409,7 @@ async fn handle_page_refresh(
             "refresh",
             qontinui_types::journey::NavigationTriggerKind::Initial,
         ),
+        crate::journey::cursor::HoldRule::UntilNextSnapshot,
     );
     response
 }
@@ -4441,30 +4467,34 @@ pub(crate) async fn handle_page_navigate(
         "navigate",
         crate::journey::cursor::push_or_replace(&body),
     );
+    // On both arms the relay answers `executed: false` before the page loads, so
+    // the edge waits for a snapshot that shows a change.
     if let Some(app) = named_app(&journey_query) {
         // A NAMED app: by-id dispatch, no fallback (see
         // `SdkActionQueryParams::app_id`).
         let version = app_version_for(&state, &app).await;
         let response = Json(named_page_navigate_with(&state.app_dispatcher, &app, body).await);
-        crate::journey::capture::record_sdk_result(
+        crate::journey::capture::record_sdk_navigation_result(
             &state,
             Some((app, version)),
             scope.as_deref(),
             false,
             &response.0,
             action,
+            crate::journey::cursor::HoldRule::UntilChanged,
         );
         return response;
     }
     let active_app = active_app_identity(&state).await;
     let response = handle_page_navigate_dispatch(State(Arc::clone(&state)), Json(body)).await;
-    crate::journey::capture::record_sdk_result(
+    crate::journey::capture::record_sdk_navigation_result(
         &state,
         active_app,
         scope.as_deref(),
         true,
         &response.0,
         action,
+        crate::journey::cursor::HoldRule::UntilChanged,
     );
     response
 }
@@ -10761,6 +10791,51 @@ async fn ",
             matches!(classify_answer(body.clone()), Ok(ActResult::Failed(_))),
             "{body}"
         );
+    }
+
+    /// The explorer starts a run through the named arm, and the relay's
+    /// fire-and-forget answer reaches it unchanged: that answer is what asks
+    /// for the hold.
+    #[tokio::test]
+    async fn a_named_navigation_delivered_but_not_executed_asks_for_the_hold() {
+        use crate::journey::capture::{delivered_unexecuted, sdk_refusal};
+        let (_registry, dispatcher) = http_app_answering(
+            "named-nav",
+            serde_json::json!({"success": true, "delivered": true, "executed": false}),
+        )
+        .await;
+        let body = named_page_navigate_with(
+            &dispatcher,
+            "named-nav",
+            serde_json::json!({"url": "/next"}),
+        )
+        .await;
+        assert!(delivered_unexecuted(&body), "{body}");
+        assert!(!sdk_refusal(&body), "it records an edge: {body}");
+    }
+
+    /// Every relay navigation is recorded through the call that can hold its
+    /// edge, the `?app_id=` arm included.
+    #[test]
+    fn every_page_navigation_is_recorded_with_its_hold_rule() {
+        let src = source_with_every_async_fn_at_column_zero();
+        for (handler, calls, rule) in [
+            ("handle_page_refresh", 1, "HoldRule::UntilNextSnapshot"),
+            ("handle_page_navigate", 2, "HoldRule::UntilChanged"),
+        ] {
+            let body = src
+                .split(format!("\nasync fn {handler}(").as_str())
+                .nth(1)
+                .and_then(|rest| rest.split("\nasync fn ").next())
+                .unwrap_or_else(|| panic!("{handler} not found"));
+            assert_eq!(
+                body.matches("record_sdk_navigation_result(").count(),
+                calls,
+                "{handler}"
+            );
+            assert_eq!(body.matches(rule).count(), calls, "{handler}");
+            assert!(!body.contains("record_sdk_result("), "{handler}");
+        }
     }
 
     /// A named app that is not there is a TRANSPORT refusal on both arms:

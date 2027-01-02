@@ -110,7 +110,7 @@
 //! mints nothing and asks for nothing. A snapshot carries no HTML input type,
 //! so a password field is not structurally visible; the closed predicate is
 //! [`is_auth_wall`]: an SDK answer carrying an authentication refusal code, or
-//! a node whose route template / page label is a login page.
+//! a page whose route template, label, path or name is a login page's.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -447,11 +447,16 @@ pub(crate) fn answer_is_auth_refusal(answer: &Value) -> bool {
 }
 
 /// Is this node a login page? See [`LOGIN_TEMPLATES`] / [`LOGIN_LABELS`].
-pub(crate) fn is_auth_wall(node: &JourneyNode) -> bool {
+/// `raw_page_is_login` ([`super::node::raw_page_is_login`]) is what the raw
+/// snapshot said: a node holds no path its app did not assert, so for most
+/// apps the node alone cannot tell.
+pub(crate) fn is_auth_wall(node: &JourneyNode, raw_page_is_login: bool) -> bool {
     let norm = |s: &str| s.trim().trim_end_matches('/').to_ascii_lowercase();
-    node.pathname_template
-        .as_deref()
-        .is_some_and(|t| LOGIN_TEMPLATES.contains(&norm(t).as_str()))
+    raw_page_is_login
+        || node
+            .pathname_template
+            .as_deref()
+            .is_some_and(|t| LOGIN_TEMPLATES.contains(&norm(t).as_str()))
         || node
             .page_label
             .as_deref()
@@ -642,6 +647,10 @@ pub struct Unsettled {
     /// The app ANSWERED a snapshot with a failure, so where it was and what
     /// it offered were not read. It is reachable — never `app_unreachable`.
     pub snapshot_refused_by_app: bool,
+    /// The run stood on a page with no identity (`unmodelled:unknown`). Every
+    /// such page shares that one node, so an affordance explored on one hides
+    /// the same affordance of another.
+    pub stood_on_unknown_page: bool,
 }
 
 impl Unsettled {
@@ -662,6 +671,7 @@ impl Unsettled {
             || self.ledger_write_failures > 0
             || self.action_outcome_unknown
             || self.snapshot_outcome_unknown
+            || self.stood_on_unknown_page
     }
 }
 
@@ -957,7 +967,8 @@ pub(crate) fn settle_stop(
              {} unreadable row(s), exhaustion unconfirmed: {}, entr(ies) open at the \
              confirming read: {}, closing look failed: {}, {} action event(s) dropped, snapshot \
              refused by the app: {}, ledger not writing: {}, {} journey write(s) failed, action \
-             outcome unknown: {}, snapshot outcome unknown: {}",
+             outcome unknown: {}, snapshot outcome unknown: {}, stood on a page with no \
+             identity: {}",
             u.unroutable,
             u.component_actions,
             u.attempts_failed,
@@ -973,7 +984,8 @@ pub(crate) fn settle_stop(
             u.ledger_not_writing,
             u.ledger_write_failures,
             u.action_outcome_unknown,
-            u.snapshot_outcome_unknown
+            u.snapshot_outcome_unknown,
+            u.stood_on_unknown_page
         )),
     )
 }
@@ -1206,6 +1218,11 @@ pub(crate) const ACTION_SETTLE: Duration = Duration::from_secs(1);
 /// showed before the action, and how often the page is peeked at meanwhile.
 pub(crate) const CHANGE_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const CHANGE_POLL: Duration = Duration::from_millis(500);
+
+// A held navigation's look starts inside its hold window, like an agent's.
+const _: () = assert!(
+    ACTION_SETTLE.as_millis() + CHANGE_WAIT.as_millis() < super::cursor::HOLD_WINDOW.as_millis()
+);
 
 // The closing look must be able to wait out a whole settle within its grace.
 const _: () =
@@ -1571,7 +1588,10 @@ impl<D: ExploreDriver> Run<'_, D> {
         self.visited.insert(node.key());
         self.node = Some(node.clone());
         self.fresh = true;
-        if is_auth_wall(&node) {
+        if is_auth_wall(
+            &node,
+            super::node::raw_page_is_login(snapshot_view(&snapshot)),
+        ) {
             return Err(Halt::Stop(
                 StopReason::AuthWall,
                 format!("node {} is a login page", node.key()),
@@ -1929,6 +1949,7 @@ pub(crate) async fn explore<D: ExploreDriver>(
     // the frontier the app has.
     let edge_events = run.d.edge_events();
     run.unsettled.edge_events_dropped = edge_events.dropped;
+    run.unsettled.stood_on_unknown_page = run.visited.contains(&unknown_node().key());
     if let (reason, Some(why)) = settle_stop(stopped_because, &run.unsettled) {
         stopped_because = reason;
         stop_explanation = why;
