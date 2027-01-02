@@ -433,7 +433,7 @@ impl UnifiedActionService {
     /// * `state_id` - The target state ID to navigate to
     /// * `config` - Optional additional configuration parameters
     /// * `monitor_index` - Optional monitor index (None searches all monitors)
-    /// * `timeout_seconds` - Optional maximum time to wait for completion (None = no timeout)
+    /// * `timeout_seconds` - Optional maximum time to wait for completion (None or 0 = an hour)
     ///
     /// # Returns
     /// `StateResult` with success/failure information
@@ -446,16 +446,11 @@ impl UnifiedActionService {
         timeout_seconds: Option<u64>,
     ) -> Result<StateResult, ActionError> {
         let start = std::time::Instant::now();
-        let timeout_str = timeout_seconds
-            .filter(|t| *t > 0)
-            .map(|t| format!("{}s", t))
-            .unwrap_or_else(|| "disabled".to_string());
-        info!(
-            "Navigating to state: {} (monitor: {:?}, timeout: {})",
-            state_id, monitor_index, timeout_str
-        );
-
         let timeout_duration = navigation_timeout(timeout_seconds);
+        info!(
+            "Navigating to state: {} (monitor: {:?}, timeout: {:?})",
+            state_id, monitor_index, timeout_duration
+        );
 
         let params = navigate_to_state_params(state_id, config, monitor_index);
 
@@ -707,12 +702,13 @@ pub async fn load_config_from_storage(
     Ok(summary)
 }
 
-/// How long to wait for a navigation. `None` and 0 both mean "until it ends":
-/// 0 is what a request that names no timeout carries (`default_timeout`).
+/// How long to wait for a navigation. `None` and 0 both name no timeout (0 is
+/// what a request without one carries, `default_timeout`) and get an hour, as
+/// `execute_action` does: the wait holds the bridge lock, and nothing ends it
+/// when the Python process dies.
 fn navigation_timeout(timeout_seconds: Option<u64>) -> Duration {
     match timeout_seconds {
-        // Effectively infinite.
-        None | Some(0) => Duration::from_secs(u64::MAX / 2),
+        None | Some(0) => Duration::from_secs(3600),
         Some(seconds) => Duration::from_secs(seconds),
     }
 }
@@ -745,10 +741,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_navigation_without_a_timeout_waits_until_it_ends() {
-        let year = Duration::from_secs(365 * 24 * 3600);
-        assert!(navigation_timeout(None) > year);
-        assert!(navigation_timeout(Some(0)) > year);
+    fn a_navigation_without_a_timeout_waits_an_hour() {
+        let hour = Duration::from_secs(3600);
+        assert_eq!(navigation_timeout(None), hour);
+        assert_eq!(navigation_timeout(Some(0)), hour);
         assert_eq!(navigation_timeout(Some(30)), Duration::from_secs(30));
     }
 
