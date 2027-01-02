@@ -145,7 +145,6 @@ import { useApplyZoneProfile } from "./useApplyZoneProfile";
 import { useZoneProfileRestore } from "./useZoneProfileRestore";
 import { useHotField } from "./useTerminalHotStore";
 import { memberOf } from "./useSessionOrg";
-import { countTabsInState, needsOperatorCount } from "./sessionCounts";
 
 const logger = createLogger("TerminalPage");
 
@@ -193,8 +192,6 @@ const WORK_MODE_SCHEMA = {
 interface TerminalPageProps {
   onNavigateToBuilder?: () => void;
   onNavigateToActive?: () => void;
-  /** Sessions that need the operator ({@link needsOperatorCount}); `null` = unknown. */
-  onSessionCountChange?: (count: number | null) => void;
   /**
    * The Terminal pages — the Session Manager's Move to page targets, and where
    * this page's own folder is read.
@@ -227,7 +224,6 @@ export function TerminalPage(props: TerminalPageProps) {
 function TerminalPageInner({
   onNavigateToBuilder: _onNavigateToBuilder,
   onNavigateToActive: _onNavigateToActive,
-  onSessionCountChange,
   pages,
 }: TerminalPageProps) {
   // The page root, handed to every global-chord listener this page owns so
@@ -1088,15 +1084,6 @@ function TerminalPageInner({
   const { handleRestartInZone } = transitionEffects;
 
   const { workflowGen, sessionManager, shellIntegration } = session;
-
-  const needsOperator = needsOperatorCount(
-    sessionManager.needsInputCount,
-    countTabsInState(tabs, stateTracking.sessionStates, "needs-input"),
-    sessionManager.needsInputKnown,
-  );
-  useEffect(() => {
-    onSessionCountChange?.(needsOperator);
-  }, [needsOperator, onSessionCountChange]);
 
   // Resume a historical (Previous Sessions) record — through THE click gate
   // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which

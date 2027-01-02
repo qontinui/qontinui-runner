@@ -536,9 +536,14 @@ export interface UseSessionManagerReturn {
   /** Rows reading `Needs you`. */
   needsInputCount: number;
   /**
+   * Those rows, each by its Claude session id, or by its tab id while it has
+   * none: one session has one id on every page and in every window.
+   */
+  needsInputIds: readonly string[];
+  /**
    * The reads `needsInputCount` rests on have answered in full: the transcript
-   * listing, its first digests, and the live registry. While this is false a
-   * zero means "none seen", not "none".
+   * listing and the live registry (a message digest never decides `Needs you`).
+   * While this is false a zero means "none seen", not "none".
    */
   needsInputKnown: boolean;
   /**
@@ -1218,9 +1223,14 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   }, [allSessions]);
   const noOutputCount = activityCounts["no-output-mid-tool"];
   const needsInputCount = activityCounts["needs-you"];
-  const firstDigestsPending =
-    digestsLoading && digestIds.length > 0 && Object.keys(digests).length === 0;
-  const needsInputKnown = transcriptsLoaded && liveRegistry.read === "ok" && !firstDigestsPending;
+  const needsInputIds = useMemo(
+    () =>
+      allSessions
+        .filter((s) => s.status.activity === "needs-you")
+        .map((s) => claudeIdOf(s) ?? s.sessionId),
+    [allSessions, claudeIdOf],
+  );
+  const needsInputKnown = transcriptsLoaded && liveRegistry.read === "ok";
 
   const unidentifiedCount = useMemo(
     () => countUnidentified(externalScan, liveRegistry.read === "ok" ? liveRegistry.pids : null),
@@ -1479,6 +1489,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     activityCounts,
     noOutputCount,
     needsInputCount,
+    needsInputIds,
     needsInputKnown,
     unidentifiedCount,
     // Session-model counts for the StatusStrip (excludes PTY-only tabs).

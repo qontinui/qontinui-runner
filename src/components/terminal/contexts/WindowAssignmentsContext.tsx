@@ -58,6 +58,8 @@ interface WindowAssignmentsValue {
    * yields the legacy owner-map-only answer.
    */
   isOwned: (sessionId: string, pageId?: string | null) => boolean;
+  /** Every open window's label, or `null` until the registry has been read. */
+  windowLabels: readonly string[] | null;
   /** The page THIS window is bound to (pop-out-page windows only), else null. */
   boundPage: string | null;
 }
@@ -151,6 +153,8 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
   // `localStorage` so `useTerminalPages` can read it synchronously at boot.
   const [pageBindings, setPageBindingsState] = useState<Record<string, string>>({});
 
+  const [windowLabels, setWindowLabels] = useState<readonly string[] | null>(null);
+
   useEffect(() => {
     let mounted = true;
 
@@ -162,6 +166,7 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
         .then((snap) => {
           if (!mounted) return;
           if (snap?.session_owner) setAssignments(snap.session_owner);
+          if (snap?.windows) setWindowLabels(Object.values(snap.windows).map((w) => w.label));
           const bindings = bindingsFromWindows(snap?.windows ?? {});
           setPageBindingsState(bindings);
           setPageBindings(bindings); // sync the localStorage mirror to Rust truth
@@ -235,8 +240,8 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
   }, [pageBindings, windowLabel]);
 
   const value = useMemo<WindowAssignmentsValue>(
-    () => ({ windowLabel, assignments, ownerOf, isOwned, boundPage }),
-    [windowLabel, assignments, ownerOf, isOwned, boundPage],
+    () => ({ windowLabel, assignments, ownerOf, isOwned, windowLabels, boundPage }),
+    [windowLabel, assignments, ownerOf, isOwned, windowLabels, boundPage],
   );
 
   return <WindowAssignmentsContext value={value}>{children}</WindowAssignmentsContext>;
@@ -255,6 +260,7 @@ export function useWindowAssignments(): WindowAssignmentsValue {
       assignments: {},
       ownerOf: () => MAIN_WINDOW_LABEL,
       isOwned: () => true,
+      windowLabels: null,
       boundPage: null,
     }),
     [],

@@ -75,6 +75,7 @@ import {
 } from "../terminalEventDemux";
 import { publishRoster, releaseRoster } from "../terminalVisibilityTiers";
 
+import { useNeedsOperatorCount } from "../useNeedsOperatorCount";
 import { useTerminalManager } from "../useTerminalManager";
 import { useZoneLayout } from "../useZoneLayout";
 import { mayRestoreIntoZone } from "../pendingCloseReducer";
@@ -1082,6 +1083,8 @@ interface TerminalSessionProviderProps {
   activePageId: string;
   onNavigateToBuilder?: () => void;
   onNavigateToActive?: () => void;
+  /** How many sessions need the operator, over every window; `null` = unknown. */
+  onNeedsOperatorCount?: (count: number | null) => void;
   children: ReactNode;
 }
 
@@ -1105,6 +1108,7 @@ export function TerminalSessionProvider({
   activePageId,
   onNavigateToBuilder,
   onNavigateToActive,
+  onNeedsOperatorCount,
   children,
 }: TerminalSessionProviderProps) {
   const [values, setValues] = useState<Record<string, TerminalSessionContextValue | null>>({});
@@ -1134,6 +1138,13 @@ export function TerminalSessionProvider({
   }, [pages, activePageId]);
 
   const activeValue = values[activePageId] ?? null;
+
+  const needsOperatorCount = useNeedsOperatorCount(
+    scopedPages.map((p) => ({ pageId: p.id, session: values[p.id] ?? null })),
+  );
+  useEffect(() => {
+    onNeedsOperatorCount?.(needsOperatorCount);
+  }, [needsOperatorCount, onNeedsOperatorCount]);
 
   // Layout effect, not a passive one, so the ref matches what the provider last
   // committed. A scope publishes its value from a passive effect, so a lookup

@@ -905,6 +905,7 @@ function AppContent() {
                       <ToastProvider showToast={showToast}>
                         <WindowAssignmentsProvider>
                           <TerminalSessionProvider
+                            onNeedsOperatorCount={setNeedsOperatorCount}
                             pages={terminalPages.pages}
                             activePageId={terminalPages.activePageId}
                             onNavigateToBuilder={navigateToBuilder}
@@ -914,7 +915,6 @@ function AppContent() {
                               <TerminalPage
                                 onNavigateToBuilder={navigateToBuilder}
                                 onNavigateToActive={navigateToActive}
-                                onSessionCountChange={setNeedsOperatorCount}
                                 pages={terminalPages.visiblePages}
                               />
                             </TerminalPageProvider>

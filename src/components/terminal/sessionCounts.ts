@@ -229,25 +229,6 @@ export function splitNeedsInput(
 }
 
 /**
- * How many sessions need the operator, for a surface that shows ONE number (the
- * navigation switch's Terminal button): everything the strip reports, its
- * headline plus its `+N external`.
- *
- * `null` is UNKNOWN: nothing was seen waiting, but a read behind the count has
- * not answered, so zero would claim more than was observed. A count above zero
- * was observed either way and is shown.
- */
-export function needsOperatorCount(
-  claudeNeedsInputCount: number,
-  tabNeedsInputCount: number,
-  known: boolean,
-): number | null {
-  const { actionable, external } = splitNeedsInput(claudeNeedsInputCount, tabNeedsInputCount);
-  const total = actionable + external;
-  return total > 0 || known ? total : null;
-}
-
-/**
  * Split the working count into what runs in THIS RUNNER and what runs outside it.
  *
  * THE DEFECT (UI-4): `workingCount` counts every running session, including

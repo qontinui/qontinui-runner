@@ -15,7 +15,6 @@ import {
   countLiveTabs,
   countTabsInState,
   formatWorking,
-  needsOperatorCount,
   splitNeedsInput,
   splitWorking,
   unionErrorCount,
@@ -100,22 +99,6 @@ describe("unionSessionCount", () => {
     expect(unionSessionCount(1, 1) > 1).toBe(false);
     expect(unionSessionCount(0, 1) > 1).toBe(false);
     expect(unionSessionCount(0, 0) > 1).toBe(false);
-  });
-});
-
-describe("needsOperatorCount", () => {
-  it("is the strip's headline plus its external share", () => {
-    expect(needsOperatorCount(2, 1, true)).toBe(2);
-    expect(needsOperatorCount(0, 2, true)).toBe(2);
-  });
-
-  it("is zero only when the reads behind it answered", () => {
-    expect(needsOperatorCount(0, 0, true)).toBe(0);
-    expect(needsOperatorCount(0, 0, false)).toBeNull();
-  });
-
-  it("shows what was seen waiting even while a read is missing", () => {
-    expect(needsOperatorCount(1, 0, false)).toBe(1);
   });
 });
 

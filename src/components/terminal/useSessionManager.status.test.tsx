@@ -187,6 +187,7 @@ async function mount(
   opts: {
     tabs?: TerminalTab[];
     visible?: string[];
+    transcriptsLoaded?: boolean;
     onCloseSessionTab?: (tabId: string) => void;
   } = {},
 ): Promise<() => UseSessionManagerReturn> {
@@ -198,7 +199,7 @@ async function mount(
       sessionStates: {},
       staleTabs: new Set<string>(),
       transcriptSessions: transcripts,
-      transcriptsLoaded: true,
+      transcriptsLoaded: opts.transcriptsLoaded ?? true,
       sessionsLoading: false,
       desktopNotify: false,
       onRefreshSessions: () => {},
@@ -264,6 +265,39 @@ describe("useSessionManager → sessionStatusModel wiring", () => {
       activity: "needs-you",
     });
     expect(get().needsInputCount).toBe(1);
+  });
+
+  it("names the sessions that need the operator, and says when that is known", async () => {
+    serve({
+      registry: [{ sessionId: "s-1", pid: 7, status: "waiting", runnerManaged: true }],
+      externalPids: [],
+    });
+    const tab = { id: "t-1", title: "x", pid: 1, isAlive: true, exitCode: null };
+    const get = await mount([], { tabs: [{ ...tab, claudeSessionId: "s-1" }] });
+    // By its Claude id, also where the row comes from a tab: another page or
+    // window shows the same session under that id.
+    expect(get().needsInputIds).toEqual(["s-1"]);
+    expect(get().needsInputKnown).toBe(true);
+  });
+
+  it("knows who needs the operator without waiting for a digest", async () => {
+    serve({ registry: [], externalPids: [] });
+    const answer = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) =>
+      cmd === "transcript_session_digests" ? new Promise(() => {}) : answer(cmd, args),
+    );
+    const get = await mount([transcript("s-1")]);
+    expect(get().needsInputKnown).toBe(true);
+  });
+
+  it.each([
+    ["the transcripts are not listed", { registry: [], transcriptsLoaded: false }],
+    ["the registry cannot be read", { registry: "fail", transcriptsLoaded: true }],
+  ] as const)("does not know who needs the operator while %s", async (_case, c) => {
+    serve({ registry: c.registry === "fail" ? "fail" : [], externalPids: [] });
+    const get = await mount([], { transcriptsLoaded: c.transcriptsLoaded });
+    expect(get().needsInputIds).toEqual([]);
+    expect(get().needsInputKnown).toBe(false);
   });
 
   it("a runner-owned process with no tab on this page is Hidden here, never Outside runner", async () => {
