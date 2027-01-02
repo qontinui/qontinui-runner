@@ -15,3 +15,5 @@
 2027-01-02T01:27:03Z	guard	2						needs_the_lane.sh_of_origin/main	
 2027-01-02T01:44:31Z	open	2						15ec7e014fafa577a8e488405be07ca62638df8c	base=main emptied=1
 2027-01-02T01:44:31Z	guard	2						needs_the_lane.sh_of_origin/main	
+2027-01-02T01:56:07Z	drop	2	2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping						gate=26d06855-7068-463b-b59e-adf0af5648f3
+2027-01-02T01:56:07Z	guard	2						needs_the_lane.sh_of_origin/main	
