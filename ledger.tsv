@@ -74,3 +74,5 @@
 2027-01-02T12:37:25Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:39:56Z	drop	1	2026-12-29-repair-qontinui-runner-pr-3781						gate=85bde0e7-4172-46d4-907d-bf6f6be4afd7
 2027-01-02T12:39:56Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T12:44:41Z	drop	1	2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id						gate=3a2d154b-41f0-4933-b9ad-bc554668dd32
+2027-01-02T12:44:41Z	guard	1						needs_the_lane.sh_of_origin/main	
