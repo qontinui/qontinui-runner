@@ -425,6 +425,8 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       { blockedBy: string; filePath: string; sinceMs: number }
     >(),
   );
+  /** When each file was last released, until an answer asked for later has come. */
+  const releasedAt = useRef(new Map<string, number>());
 
   // Find tab ID by holder_name (matches tab title)
   const findTabByHolderName = (holderName: string): string | undefined => {
@@ -567,6 +569,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
     // file-lock events.
     on<FileLockEvent>("file-lock-released", (event) => {
       const { holder_name, task_run_id, file_path } = event.payload;
+      releasedAt.current.set(lockedFileKey(file_path), Date.now());
       // Try matching by holder_name first (tab title), fall back to
       // task_run_id (claudeSessionId) so SDK-style tabs still clear.
       const tabId =
@@ -763,6 +766,11 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         }
       }
 
+      // A hold that an event has ended since the answer was asked for stays ended.
+      for (const [file, at] of releasedAt.current) {
+        if (at < snapshot.askedAt) releasedAt.current.delete(file);
+      }
+
       // Approximate waiter counts per holder: for each currently-waiting
       // tab tracked in `waitingHolders`, increment the count of the
       // holder it's blocked on. The runner doesn't expose this
@@ -783,8 +791,9 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
           // By name or, for a tab that was renamed since, by session.
           const held = snapshot.locks.filter(
             (lock) =>
-              lock.holder_name === tab.title ||
-              (!!tab.claudeSessionId && lock.holder_task_run_id === tab.claudeSessionId),
+              !releasedAt.current.has(lockedFileKey(lock.file_path)) &&
+              (lock.holder_name === tab.title ||
+                (!!tab.claudeSessionId && lock.holder_task_run_id === tab.claudeSessionId)),
           );
           if (held.length > 0) {
             // Tab holds locks — clear any stale waiting entry and

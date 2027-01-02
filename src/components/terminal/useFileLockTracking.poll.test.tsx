@@ -180,6 +180,27 @@ describe("a state whose event was missed", () => {
     expect(states("p1")).toMatchObject({ "1": { waiterCount: 1 }, "2": { kind: "waiting" } });
   });
 
+  it("keeps a release that came while the answer was on its way", async () => {
+    locks = [lock("/r/a.rs", "A"), lock("/r/b.rs", "B")];
+    await show({ p1: [tab("1", "A"), tab("2", "B")] });
+    let answer = () => {};
+    const asked = [...locks];
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          answer = () => resolve({ ok: true, json: async () => asked });
+        }),
+    );
+    await pass(10_000);
+    emit("file-lock-released", { file_path: "/r/a.rs", holder_name: "A", task_run_id: "run" });
+    answer();
+    await pass(5);
+    expect(states("p1")).toMatchObject({ "1": { kind: "idle" }, "2": { kind: "holding" } });
+    // A later answer counts again.
+    await pass(10_000);
+    expect(states("p1")).toMatchObject({ "1": { kind: "holding" } });
+  });
+
   it("does not end the hold of a tab that was renamed", async () => {
     locks = [lock("/r/a.rs", "A", "session-a")];
     await show({ p1: [tab("1", "A", "session-a")] });
