@@ -70,3 +70,5 @@
 2027-01-02T12:28:19Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:34:47Z	drop	1	2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id	2aaeacf3f829d147f73d4c46de3ba8eaea75bb55	1a8a15c7490f745ae0afc947a0634f1c38a314b2				ref=lane-evict/2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id/1a8a15c7 session=f55c8bcd-4af2-4939-b28e-234c33d94e7d conflicts_with=71c9abc26e3fb39f6f65daf33723ddaae101c0af reason=does_not_fit_main
 2027-01-02T12:34:47Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T12:37:25Z	drop	1	2026-12-27-accessibility-capture-reads-the-wrong-scope						gate=3ada9d80-0d02-4442-b9b1-6a45bb5f04e8
+2027-01-02T12:37:25Z	guard	1						needs_the_lane.sh_of_origin/main	
