@@ -14,3 +14,5 @@
 2027-01-02T04:11:42Z	guard	2						needs_the_lane.sh_of_origin/main	
 2027-01-02T04:18:30Z	open	2						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main emptied=1
 2027-01-02T04:18:30Z	guard	2						needs_the_lane.sh_of_origin/main	
+2027-01-02T04:18:50Z	drop	2	2026-11-03-a-runner-with-no-logged-in-claude-account-keeps-an-open-agent-lane-so-coord-burns-spawns-on-it						gate=3034dde1-3011-43cf-84ea-b0cb3731f577
+2027-01-02T04:18:50Z	guard	2						needs_the_lane.sh_of_origin/main	
