@@ -692,10 +692,10 @@ fn insert_bounded(
 }
 
 /// Who sent a Tauri `ui-bridge-pong`, parsed out of its payload
-/// (`{ timestamp, label, doc }`).
+/// (`{ timestamp, label, doc, frameWaitMs, answerWaitMs, hidden }`).
 ///
-/// Both halves are `Option` because both are absent from a payload this
-/// process did not write — and both absences read the same way: not evidence.
+/// All parts are `Option` because all are absent from a payload this
+/// process did not write — and every absence reads the same way: not evidence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PongEventSender {
     /// The sending window's Tauri label. `None` ⇒ not main-window evidence.
@@ -703,6 +703,8 @@ pub struct PongEventSender {
     /// The sending document's nonce. `None` ⇒ the document is unidentified,
     /// which [`document_identity_changed`] never reads as a new one.
     pub document: Option<String>,
+    /// How long that page has been waiting for a frame and for an answer.
+    pub clock: Option<crate::window_paint::WindowClock>,
 }
 
 /// Parse a Tauri `ui-bridge-pong` payload into its [`PongEventSender`].
@@ -731,6 +733,7 @@ pub fn pong_event_sender(payload: &str) -> PongEventSender {
     PongEventSender {
         label: field("label"),
         document: field("doc"),
+        clock: crate::window_paint::WindowClock::from_payload(&value),
     }
 }
 
@@ -4273,14 +4276,22 @@ mod tests {
             PongEventSender {
                 label: Some("main".to_string()),
                 document: Some("n1".to_string()),
+                clock: None,
             }
         );
         // Tauri 2.x double-serialization.
         assert_eq!(
-            pong_event_sender(r#""{\"timestamp\":1,\"label\":\"terminal-3\",\"doc\":\"n2\"}""#),
+            pong_event_sender(
+                r#""{\"timestamp\":1,\"label\":\"terminal-3\",\"doc\":\"n2\",\"frameWaitMs\":3000,\"answerWaitMs\":0,\"hidden\":false}""#
+            ),
             PongEventSender {
                 label: Some("terminal-3".to_string()),
                 document: Some("n2".to_string()),
+                clock: Some(crate::window_paint::WindowClock {
+                    frame_wait_ms: 3_000,
+                    answer_wait_ms: 0,
+                    hidden: false,
+                }),
             }
         );
         // The two halves are independent: a label without a nonce is a
@@ -4290,6 +4301,7 @@ mod tests {
             PongEventSender {
                 label: Some("main".to_string()),
                 document: None,
+                clock: None,
             }
         );
         // The legacy payload shape, garbage, and non-string fields: nothing.

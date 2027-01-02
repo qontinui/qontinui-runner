@@ -400,6 +400,7 @@ mod win32_compat;
 mod window_assignments;
 mod window_freeze_notice; // What the person is told when the window freezes
 mod window_manager;
+mod window_paint;
 mod window_placement;
 mod workflow;
 mod workflow_event_bus;

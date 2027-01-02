@@ -52,7 +52,7 @@ import {
 } from "./ui-bridge-events";
 
 import type { UIBridgeRequestPayload, UIBridgeResponsePayload } from "./ui-bridge-events/types";
-import { answerPing, httpSendResponse, httpSendPong } from "./ui-bridge-events/utils";
+import { answerPing, httpSendResponse, startSafetyNetPongs } from "./ui-bridge-events/utils";
 
 /**
  * Hook that handles UI Bridge requests from Tauri events.
@@ -299,26 +299,22 @@ export function useUIBridgeEventHandler(): void {
         // native UI thread is hung and the window will not even close. Rust
         // keeps a separate event-provenance clock so the two cases are
         // distinguishable — see the 2026-08-19 plan.
-        const pongInterval = setInterval(() => {
-          httpSendPong("safety-net", myWindowLabelRef.current).catch(() => {});
-        }, 3000);
+        //
+        // The first one goes out at once, so that Rust-side requests waiting
+        // on the readiness gate need not wait for the next ping. It asserts
+        // only that this renderer mounted, and is labeled like every other
+        // pong: the gate waits for the MAIN window, so a pop-out mounting must
+        // not open it.
+        const stopPongs = startSafetyNetPongs(() => myWindowLabelRef.current);
 
         log.debug("Listener set up successfully");
-
-        // Signal readiness immediately rather than waiting for next ping cycle.
-        // This unblocks any Rust-side requests waiting on the readiness gate.
-        // "safety-net": nothing was delivered to trigger it, so it asserts
-        // only that this renderer mounted. Labeled like every other pong: the
-        // readiness gate waits for the MAIN window, so a pop-out mounting must
-        // not open it.
-        httpSendPong("safety-net", myWindowLabelRef.current).catch(() => {});
 
         // Store ping unlisten for cleanup
         const originalUnlisten = unlisten;
         unlisten = () => {
           originalUnlisten?.();
           unlistenPing();
-          clearInterval(pongInterval);
+          stopPongs();
         };
       } catch (error) {
         console.error("[UIBridgeEventHandler] Failed to set up listener:", error);

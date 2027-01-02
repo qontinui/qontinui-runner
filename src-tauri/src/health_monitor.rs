@@ -1253,7 +1253,8 @@ fn wedge_detail(kind: WedgeKind, unresponsive_for_secs: u64) -> String {
 /// `coord_worker_dead`, `coord_no_leader`, `coord_liveness_unknown`; plus,
 /// through `alloc_breadcrumb`'s own handle, the exhaustion tokens listed
 /// above);
-/// `detail` is the prose after it.
+/// `detail` is the prose after it. The tokens about what the window shows
+/// (`window_not_painting`, `window_no_answers`) are in `window_paint.rs`.
 ///
 /// Best-effort by contract: the process is already sick, so a failure to write
 /// must never make it worse.
@@ -2294,6 +2295,7 @@ pub fn start_health_monitor() {
         // undiagnosable after the fact as a backend one.
         let mut ui_wedge = WedgeDetector::with_diagnostics(WedgeKind::UiThread);
         let mut command_wedge = WedgeDetector::with_diagnostics(WedgeKind::Commands);
+        let mut window_paint = crate::window_paint::PaintWatch::default();
         let mut prober = LivezProber::new();
         while MONITOR_RUNNING.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(SELF_PROBE_INTERVAL_SECS));
@@ -2312,6 +2314,7 @@ pub fn start_health_monitor() {
             // census or logs, so a blocked subscriber can no longer erase the
             // evidence.
             wedge.observe_at(prober.probe(), probe_started);
+            window_paint.tick(probe_started);
 
             // UNKNOWN (no cached HWND yet, non-Windows, a rejected
             // handle) never accumulates toward an escalation — but it is
