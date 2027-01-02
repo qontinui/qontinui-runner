@@ -122,6 +122,9 @@ pub struct SizeChange {
     pub rows: u16,
 }
 
+/// How many of the rows above the normal screen a grid remembers.
+const MAX_ROWS_ABOVE: usize = 200;
+
 /// How many size changes a grid remembers; the oldest goes first.
 const MAX_SIZE_CHANGES: usize = 32;
 
@@ -169,8 +172,11 @@ pub struct Grid {
     /// the next read starts.
     read_end: u64,
     /// For each line that left the top of the normal screen, where the read
-    /// that moved it starts. Oldest first, at most one screen of them.
+    /// that moved it starts. Oldest first, at most [`MAX_ROWS_ABOVE`].
     scrolled_at: VecDeque<u64>,
+    /// The rows right above the normal screen, oldest first, without the blank
+    /// end of each. They come back when the screen gets more rows.
+    above: VecDeque<Vec<Cell>>,
     /// Tracks whether the absorbed stream is at a sequence boundary.
     stream_boundary: SequenceBoundary,
     /// DEC private mode 2004 — bracketed paste. Tracked here because it is the
@@ -307,6 +313,7 @@ impl Grid {
             stream_end: 0,
             read_end: 0,
             scrolled_at: VecDeque::new(),
+            above: VecDeque::new(),
             stream_boundary: SequenceBoundary::default(),
             bracketed_paste: false,
             dirty: false,
@@ -433,10 +440,13 @@ impl Grid {
         }
         let from = (self.cols, self.rows);
         let to = (cols, rows);
+        // The alternate screen has no rows above it.
+        let above = self.normal.is_none().then_some(&mut self.above);
         resize_screen(
             &mut self.cells,
             &mut self.cursor.row,
             &mut self.saved,
+            above,
             from,
             to,
         );
@@ -445,6 +455,7 @@ impl Grid {
                 &mut normal.cells,
                 &mut normal.row,
                 &mut normal.saved,
+                Some(&mut self.above),
                 from,
                 to,
             );
@@ -543,6 +554,7 @@ impl Grid {
     fn reset(&mut self) {
         self.leave_alternate();
         self.clear();
+        self.above.clear();
         self.cursor.visible = true;
         self.saved = None;
         self.scroll_top = 0;
@@ -638,7 +650,11 @@ impl Grid {
                 saved: n.saved,
                 region: (n.scroll_top, n.scroll_bottom),
             }),
-            scrolled_at: self.scrolled_at.iter().copied().collect(),
+            scrolled_at: {
+                let most = self.rows as usize;
+                let older = self.scrolled_at.len().saturating_sub(most);
+                self.scrolled_at.iter().skip(older).copied().collect()
+            },
         }
     }
 
@@ -791,9 +807,9 @@ impl Grid {
         if top == 0 && self.normal.is_none() {
             self.scrolled_at
                 .extend(std::iter::repeat_n(self.read_end, n));
-            let most = self.rows as usize;
-            let over = self.scrolled_at.len().saturating_sub(most);
+            let over = self.scrolled_at.len().saturating_sub(MAX_ROWS_ABOVE);
             self.scrolled_at.drain(..over);
+            keep_above(&mut self.above, self.cells[..n * cols].chunks(cols));
         }
         for r in top..=bottom {
             let src = r + n;
@@ -981,29 +997,79 @@ impl Grid {
     }
 }
 
-/// Bring one screen from size `from` to size `to` (columns, rows). Columns are
-/// cut or padded. Of fewer rows, those below the cursor's go first and then
-/// those at the top, so the cursor's row stays.
+/// Bring one screen from size `from` to size `to` (columns, rows), as the page's
+/// terminal does. Columns are cut or padded. Of fewer rows, those below the
+/// cursor's go first and then those at the top, so the cursor's row stays. More
+/// rows come from `above` when the cursor is in the last one, and else, or when
+/// there are none left, blank ones at the bottom.
 fn resize_screen(
     cells: &mut Vec<Cell>,
     cursor_row: &mut u16,
     saved: &mut Option<SavedCursor>,
+    above: Option<&mut VecDeque<Vec<Cell>>>,
     from: (u16, u16),
     to: (u16, u16),
 ) {
     let gone = (*cursor_row + 1).saturating_sub(to.1);
+    let cols = from.0 as usize;
+    let mut back = Vec::new();
+    if let Some(above) = above {
+        keep_above(above, cells[..gone as usize * cols].chunks(cols));
+        if *cursor_row + 1 == from.1 {
+            let on_screen = cells.chunks(cols).skip(gone as usize);
+            let more = rows_that_fit(above, on_screen.take(*cursor_row as usize + 1), from, to);
+            back.extend(above.drain(above.len() - more..));
+        }
+    }
     let mut resized = vec![Cell::default(); to.0 as usize * to.1 as usize];
-    let width = from.0.min(to.0) as usize;
-    let old = cells.chunks(from.0 as usize).skip(gone as usize);
-    for (new, old) in resized.chunks_mut(to.0 as usize).zip(old) {
+    let old = cells.chunks(cols).skip(gone as usize);
+    let rows = back.iter().map(Vec::as_slice).chain(old);
+    for (new, old) in resized.chunks_mut(to.0 as usize).zip(rows) {
+        let width = new.len().min(old.len());
         new[..width].copy_from_slice(&old[..width]);
     }
     *cells = resized;
-    *cursor_row -= gone;
+    let back = back.len() as u16;
+    *cursor_row = *cursor_row - gone + back;
     if let Some(saved) = saved {
-        saved.row = saved.row.saturating_sub(gone);
+        saved.row = saved.row.saturating_sub(gone) + back;
         saved.col = saved.col.min(to.0 - 1);
     }
+}
+
+/// A row without its blank end.
+fn used(row: &[Cell]) -> &[Cell] {
+    let last = row.iter().rposition(|cell| *cell != Cell::default());
+    &row[..last.map_or(0, |last| last + 1)]
+}
+
+/// How many rows of `above` come back to a screen with more rows. The page's
+/// terminal wraps a row that is too long now, so fewer of them fit.
+fn rows_that_fit<'a>(
+    above: &VecDeque<Vec<Cell>>,
+    on_screen: impl Iterator<Item = &'a [Cell]>,
+    from: (u16, u16),
+    to: (u16, u16),
+) -> usize {
+    let wrapped = |row: &[Cell]| used(row).len().div_ceil(to.0 as usize).max(1);
+    let mut free = (to.1 as usize).saturating_sub(on_screen.map(wrapped).sum());
+    let more = to.1.saturating_sub(from.1) as usize;
+    let fits = above.iter().rev().take(more).take_while(|row| {
+        let needed = wrapped(row);
+        let fits = needed <= free;
+        free = free.saturating_sub(needed);
+        fits
+    });
+    fits.count()
+}
+
+/// Keep the rows that leave the top of the normal screen.
+fn keep_above<'a>(above: &mut VecDeque<Vec<Cell>>, rows: impl Iterator<Item = &'a [Cell]>) {
+    for row in rows {
+        above.push_back(used(row).to_vec());
+    }
+    let over = above.len().saturating_sub(MAX_ROWS_ABOVE);
+    above.drain(..over);
 }
 
 // ---- Sequence boundary ---------------------------------------------------
@@ -1616,12 +1682,13 @@ impl<'a> Perform for GridPerformer<'a> {
                         }
                         self.grid.clear_row_range(row, 0, col + 1);
                     }
-                    // 3 clears the history, which the grid does not keep.
                     2 => {
                         for r in 0..rows {
                             self.grid.clear_row_range(r, 0, cols);
                         }
                     }
+                    // The rows above the screen.
+                    3 => self.grid.above.clear(),
                     _ => {}
                 }
             }
@@ -2776,6 +2843,114 @@ mod tests {
         let start = grid.read_end;
         let at = read(&mut grid, b"\x1b[1;2r\x1b[2H\n\n");
         assert_eq!(at, serde_json::json!([12, start, start]));
+    }
+
+    #[test]
+    fn a_resize_does_not_change_how_many_lines_scrolled() {
+        let mut grid = Grid::new(10, 3);
+        let text = b"\n".repeat(22);
+        feed(&mut grid, &text);
+        grid.absorb_stream(0, &text);
+        for (rows, told) in [(3, 3), (30, 20), (2, 2), (12, 12)] {
+            grid.resize(10, rows);
+            assert_eq!(grid.pane_snapshot().scrolled_at.len(), told);
+        }
+    }
+
+    #[test]
+    fn a_resize_moves_rows_over_the_top_and_back() {
+        let mut grid = Grid::new(10, 4);
+        feed(&mut grid, b"a\r\nb\r\nc\r\nd\r\ne");
+        let lines = |grid: &Grid| grid.text_snapshot().lines.join("|");
+        assert_eq!(lines(&grid), "b|c|d|e");
+        grid.resize(10, 2);
+        assert_eq!(lines(&grid), "d|e");
+        grid.resize(10, 3);
+        assert_eq!(lines(&grid), "c|d|e");
+        grid.resize(10, 6);
+        assert_eq!(lines(&grid), "a|b|c|d|e|");
+        assert_eq!(grid.cursor.row, 4);
+    }
+
+    #[test]
+    fn more_rows_are_blank_below_a_cursor_that_is_not_in_the_last_row() {
+        let mut grid = Grid::new(10, 2);
+        feed(&mut grid, b"a\r\nb\r\nc\x1b[1;1H");
+        grid.resize(10, 4);
+        assert_eq!(grid.text_snapshot().lines, ["b", "c", "", ""]);
+    }
+
+    #[test]
+    fn only_the_last_rows_above_the_screen_are_kept() {
+        let mut grid = Grid::new(10, 2);
+        feed(&mut grid, &b"x\r\n".repeat(MAX_ROWS_ABOVE + 50));
+        assert_eq!(grid.above.len(), MAX_ROWS_ABOVE);
+    }
+
+    #[test]
+    fn a_saved_cursor_moves_down_with_its_row() {
+        let mut grid = Grid::new(10, 2);
+        feed(&mut grid, b"a\r\nb\r\nc\x1b7");
+        grid.resize(10, 3);
+        feed(&mut grid, b"\x1b[H\x1b8!");
+        assert_eq!(grid.text_snapshot().lines, ["a", "b", "c!"]);
+    }
+
+    /// The page's terminal shows the long row in two then.
+    #[test]
+    fn a_row_comes_back_only_where_it_fits_when_it_is_wrapped() {
+        for (rows, lines) in [
+            (3, vec!["b", "c", ""]),
+            (4, vec!["12345", "b", "c", ""]),
+            (5, vec!["a", "12345", "b", "c", ""]),
+        ] {
+            let mut grid = Grid::new(10, 2);
+            feed(&mut grid, b"a\r\n1234567890\r\nb\r\nc");
+            grid.resize(5, rows);
+            assert_eq!(grid.text_snapshot().lines, lines);
+        }
+    }
+
+    #[test]
+    fn a_narrower_screen_does_not_cut_the_rows_above_it() {
+        let mut grid = Grid::new(10, 2);
+        feed(&mut grid, b"a\r\n1234567890\r\nb\r\nc");
+        grid.resize(5, 2);
+        grid.resize(10, 2);
+        grid.resize(10, 4);
+        assert_eq!(grid.text_snapshot().lines, ["a", "1234567890", "b", "c"]);
+    }
+
+    #[test]
+    fn a_full_screen_program_gets_no_rows_from_above() {
+        let mut grid = Grid::new(10, 2);
+        feed(&mut grid, b"a\r\nb\r\nc\x1b[?1049h1\r\n2\r\n3");
+        grid.resize(10, 4);
+        assert_eq!(grid.text_snapshot().lines, ["2", "3", "", ""]);
+        feed(&mut grid, b"\x1b[4;1H\n\n\x1b[?1049l");
+        assert_eq!(grid.text_snapshot().lines, ["a", "b", "c", ""]);
+    }
+
+    #[test]
+    fn rows_of_an_erased_history_do_not_come_back() {
+        for erase in ["\x1b[3J", "\x1bc\n"] {
+            let mut grid = Grid::new(10, 2);
+            feed(&mut grid, b"a\r\nb\r\nc");
+            feed(&mut grid, erase.as_bytes());
+            grid.resize(10, 4);
+            assert!(!grid.text_snapshot().lines.contains(&"a".to_string()));
+        }
+    }
+
+    #[test]
+    fn a_resize_under_a_full_screen_keeps_the_rows_of_the_normal_one() {
+        let mut grid = Grid::new(10, 3);
+        feed(&mut grid, b"a\r\nb\r\nc\x1b[?1049h\x1b[Hfull\n\n\n");
+        grid.resize(10, 1);
+        grid.resize(10, 3);
+        assert!(!grid.text_snapshot().lines.contains(&"a".to_string()));
+        feed(&mut grid, b"\x1b[?1049l");
+        assert_eq!(grid.text_snapshot().lines, ["a", "b", "c"]);
     }
 
     #[test]
