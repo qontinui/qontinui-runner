@@ -60,9 +60,20 @@
 //! release, then (like another refusal) warns once and retries every
 //! [`WRITE_BACKOFF`].
 //!
-//! One not-ready reading never holds, because a hold arms wind-down (a drain
-//! closes finished sessions and idle looping agents), and a single bad read of
-//! a credentials file must not do that.
+//! "Ready" here is [`lane_ready`]: a valid Claude account, or a runner that can
+//! run agents without one (another provider, or a launchable ACP agent that is
+//! not handed the Claude account). The
+//! drain closes the whole lane, scheduled work and ACP continuations included,
+//! so holding such a runner would stop work that needs no Claude login. The
+//! price is paid on that runner's Claude-only work: gate continuations are still
+//! deferred one by one before their claim, but coord's agent spawns and scheduled
+//! prompts have no check of their own and fail there, as they did before this
+//! module. Only the runner's default provider counts: one on the Claude CLI whose
+//! workflows name another provider per step is still held.
+//!
+//! One not-ready reading never holds, because a hold pauses every autonomous
+//! spawn and arms the wind-down of idle looping agents, and a single bad read
+//! of a credentials file must not do that.
 //!
 //! ## A timer caller of coord's door
 //!
@@ -76,7 +87,7 @@
 //!
 //! ## What a tick costs the accounts
 //!
-//! The account predicate is the spawn's own, `spawn_account_ready`. The check
+//! The account part of it is the spawn's own, `spawn_account_ready`. The check
 //! beneath it may START a background token refresh for a login near or past
 //! expiry, on a thread of its own, deduplicated per config dir and backed off
 //! after a failure; it never waits for one. This loop asks every heartbeat
@@ -824,17 +835,63 @@ impl HoldMemory {
 /// tick against a fake coord. [`HoldEnv::production`] is the real set.
 pub(crate) struct HoldEnv {
     pub owns_shared_root_state: fn() -> bool,
-    /// The spawn's own account predicate. Run on the blocking pool.
+    /// Whether the lane has an agent it can run ([`lane_ready`]). Run on the
+    /// blocking pool.
     pub account_ready: fn() -> bool,
     /// Every tenant this device is bound to, for the release sweep.
     pub bound_tenants: fn() -> Vec<Uuid>,
+}
+
+/// Whether this runner's lane has an agent it can run: one that needs no Claude
+/// account, or a credential-valid account for the spawn. Blocking.
+pub(crate) fn lane_ready() -> bool {
+    runs_agents_without_claude_account(&crate::settings::get_ai_settings(), |program| {
+        crate::acp_session::resolve_program(program).is_some()
+    }) || crate::ai_provider::spawn_account_ready()
+}
+
+/// PURE over the settings and the probe: whether autonomous work can run here
+/// with no Claude login. True for a provider the agentic loop drives without one,
+/// and for an ACP agent this runner advertises to coord (the same test, so an
+/// entry that cannot be launched does not count). An ACP entry with an
+/// `env_account_var` is handed the picked Claude account, so it is assumed to need
+/// a login too.
+fn runs_agents_without_claude_account(
+    settings: &crate::settings::AiSettings,
+    launchable: impl Fn(&str) -> bool,
+) -> bool {
+    use crate::settings::AiProvider;
+    let provider_runs = match settings.provider {
+        // Ollama is not wired into the agentic loop (`ai_provider::routing`), so
+        // such a runner has nothing to run but Claude.
+        AiProvider::ClaudeCli | AiProvider::Ollama => false,
+        AiProvider::ClaudeApi
+        | AiProvider::GeminiCli
+        | AiProvider::GeminiApi
+        | AiProvider::PiCli
+        | AiProvider::OpenAiCompatible => true,
+    };
+    if provider_runs {
+        return true;
+    }
+    let without_account = settings
+        .acp_agents
+        .iter()
+        .filter(|(_, agent)| {
+            // Blank reads as unset, as the ACP launcher reads it.
+            let var = agent.env_account_var.as_deref().unwrap_or_default();
+            var.trim().is_empty()
+        })
+        .map(|(id, agent)| (id.clone(), agent.clone()))
+        .collect();
+    !super::acp_agent_capabilities(&without_account, launchable).is_empty()
 }
 
 impl HoldEnv {
     pub(crate) fn production() -> Self {
         Self {
             owns_shared_root_state: crate::instance::owns_shared_root_state,
-            account_ready: crate::ai_provider::spawn_account_ready,
+            account_ready: lane_ready,
             bound_tenants: || {
                 super::resolve_heartbeat_binding_set()
                     .map(|b| b.tenant_ids)

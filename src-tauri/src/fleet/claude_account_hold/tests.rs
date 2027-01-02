@@ -39,6 +39,77 @@ fn other_lane(until: DateTime<Utc>) -> LaneView {
 
 const WORKHORSE: RoleReading = RoleReading::Known(Some(DispatchRole::Workhorse));
 
+/// A runner whose autonomous work needs no Claude login is ready without one:
+/// a provider the agentic loop drives, or an ACP agent that can be launched here
+/// and is handed no Claude account.
+#[test]
+fn a_runner_needs_a_claude_account_only_when_nothing_else_can_run() {
+    use crate::settings::{AcpAgentSettings, AiProvider, AiSettings};
+
+    let claude_only = AiSettings::default();
+    assert_eq!(claude_only.provider, AiProvider::ClaudeCli);
+    assert!(!runs_agents_without_claude_account(&claude_only, |_| true));
+
+    for provider in [
+        AiProvider::ClaudeApi,
+        AiProvider::GeminiCli,
+        AiProvider::GeminiApi,
+        AiProvider::PiCli,
+        AiProvider::OpenAiCompatible,
+    ] {
+        let settings = AiSettings {
+            provider,
+            ..AiSettings::default()
+        };
+        assert!(
+            runs_agents_without_claude_account(&settings, |_| false),
+            "{provider:?} work needs no Claude login"
+        );
+    }
+
+    let ollama = AiSettings {
+        provider: AiProvider::Ollama,
+        ..AiSettings::default()
+    };
+    assert!(
+        !runs_agents_without_claude_account(&ollama, |_| true),
+        "the agentic loop cannot drive Ollama"
+    );
+
+    let mut with_acp = AiSettings::default();
+    with_acp.acp_agents.insert(
+        "gemini".to_string(),
+        AcpAgentSettings {
+            program: "gemini".to_string(),
+            args: Vec::new(),
+            env_account_var: None,
+        },
+    );
+    assert!(runs_agents_without_claude_account(&with_acp, |p| p == "gemini"));
+    assert!(
+        !runs_agents_without_claude_account(&with_acp, |_| false),
+        "an ACP entry that cannot be launched runs nothing"
+    );
+    let gemini = with_acp
+        .acp_agents
+        .get_mut("gemini")
+        .expect("inserted above");
+    gemini.env_account_var = Some("  ".to_string());
+    assert!(
+        runs_agents_without_claude_account(&with_acp, |_| true),
+        "a blank variable name hands the agent nothing"
+    );
+    with_acp
+        .acp_agents
+        .get_mut("gemini")
+        .expect("inserted above")
+        .env_account_var = Some("CLAUDE_CONFIG_DIR".to_string());
+    assert!(
+        !runs_agents_without_claude_account(&with_acp, |_| true),
+        "an ACP agent handed the Claude account needs a login"
+    );
+}
+
 fn read_as(lane: LaneView, role: RoleReading) -> DrainView {
     DrainView::Read { lane, role }
 }
@@ -1463,6 +1534,40 @@ mod over_http {
             "the release's read-back is folded"
         );
         assert_eq!(mem.recorded, None);
+    }
+
+    /// A runner set to another provider runs its scheduled work without a Claude
+    /// login, so the production predicate must not hold its lane, and must give
+    /// back a hold taken before the provider changed.
+    #[tokio::test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the default-location check reads the real login Keychain on macOS"
+    )]
+    async fn a_runner_on_another_provider_gives_its_hold_back_and_takes_no_new_one() {
+        let (base, coord) = start_fake_coord().await;
+        let _runner = NoAccountRunner::arrange(&base).await;
+        let env = primary_env();
+        let mut mem = HoldMemory::default();
+        tick(&mut mem, &env).await;
+        tick(&mut mem, &env).await;
+        assert_eq!(lock(&coord).holds.len(), 1, "the premise: the lane is held");
+
+        let mut settings = crate::settings::load_settings();
+        settings.ai.provider = crate::settings::AiProvider::GeminiCli;
+        crate::settings::save_settings(&settings).expect("write the fixture's settings");
+        assert!(
+            !crate::ai_provider::spawn_account_ready(),
+            "the premise: there is still no Claude login"
+        );
+
+        for _ in 0..4 {
+            tick(&mut mem, &env).await;
+        }
+        let c = lock(&coord);
+        assert_eq!(c.releases.len(), 1, "the hold is given back: {c:?}");
+        assert!(c.lane.is_none(), "the lane is open: {c:?}");
+        assert_eq!(c.holds.len(), 1, "and never taken again: {c:?}");
     }
 
     /// ARMING, through the loop. The supervised loop body
