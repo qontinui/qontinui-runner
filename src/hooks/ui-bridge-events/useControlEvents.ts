@@ -1,7 +1,6 @@
 import { useCallback } from "react";
 import { getApiPort, getApiBase } from "@/lib/runner-api";
-import type { MainTabId } from "@/components/app/tab-types";
-import { migrateTabId } from "@/components/app/tab-types";
+import { resolveExternalTabId } from "@/components/app/tab-types";
 import { readPinnedPageId } from "@/lib/pinnedPage";
 import type { UIBridgeRequestPayload, UIBridgeEventContext } from "./types";
 import {
@@ -392,8 +391,17 @@ export function useControlEvents(
             return true;
           }
 
-          // Validate via migrateTabId (maps legacy names, validates against VALID_TAB_IDS)
-          const resolved = migrateTabId(tab);
+          const resolved = resolveExternalTabId(tab);
+          if (resolved === null) {
+            await sendResponse({
+              requestId,
+              type,
+              success: false,
+              error: `unknown tab "${tab}"`,
+              timestamp: Date.now(),
+            });
+            return true;
+          }
 
           if (readPinnedPageId() !== null && resolved !== "terminal") {
             await sendResponse({
@@ -409,7 +417,7 @@ export function useControlEvents(
           // Use direct tab setter (bypasses PAGE_TO_TAB)
           window.dispatchEvent(
             new CustomEvent("ui-bridge-set-tab", {
-              detail: { tab: resolved as MainTabId },
+              detail: { tab: resolved },
             }),
           );
 

@@ -58,6 +58,21 @@ describe("navigate_tab", () => {
     expect(await useRequest(useControlEvents, "", to("help"))).toMatchObject({ success: true });
     expect(setTab).toHaveBeenCalledTimes(1);
   });
+
+  it("opens the page with the id asked for, not where a stored id is moved to", async () => {
+    expect(await useRequest(useControlEvents, "", to("projects"))).toMatchObject({
+      success: true,
+      data: { navigatedTo: "projects" },
+    });
+  });
+
+  it("refuses an id that names no page", async () => {
+    expect(await useRequest(useControlEvents, "", to("no-such-tab"))).toMatchObject({
+      success: false,
+      error: expect.stringContaining("no-such-tab"),
+    });
+    expect(setTab).not.toHaveBeenCalled();
+  });
 });
 
 describe("tab_activate", () => {
