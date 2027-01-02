@@ -16382,6 +16382,8 @@ fn provision_agent_definitions_layers(
         &written,
         &disowned,
         &tracked,
+        // A definition carries no mark that says whose it is.
+        None,
     );
     report
 }

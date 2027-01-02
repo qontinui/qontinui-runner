@@ -356,6 +356,13 @@ run_case "look-alike bot login is not arm (a) -> fail" 1 "FAIL:" \
   "qontinui-dev" "" "$CODE"$'\n'"$PINS"
 run_case "no bot-owned path -> pass" 0 "no bot-owned path touched" \
   "jspinak" "" "$CODE"$'\n'"$LOCK"
+HL="src-tauri/src/fleet_skill_helpers.txt"
+run_case "a skill carry with the helper-text list -> pass (arm b)" 0 "arm (b)" \
+  "jspinak" "" "$FS"$'\n'"$HL"
+run_case "the helper-text list does not excuse code beside a bundle path -> fail" 1 "FAIL:" \
+  "jspinak" "" "$FS"$'\n'"$HL"$'\n'"$CODE"
+run_case "the helper-text list with code, no bundle path -> no bot path" 0 "no bot-owned path touched" \
+  "jspinak" "" "$HL"$'\n'"$CODE"
 run_case "a nested Cargo.lock is not arm (b) scope -> fail" 1 "FAIL:" \
   "jspinak" "" "$PINS"$'\n'"vendor/tao-0.37.2/Cargo.lock"
 run_case "fleet_commands.rs (the module, not the bundle) -> no bot path" 0 "no bot-owned path touched" \

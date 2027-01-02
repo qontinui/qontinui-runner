@@ -6,8 +6,20 @@
 //! line 2 of their YAML frontmatter:
 //!
 //! ```text
-//! qontinui-provenance: source=<builtin|served|disk_cache|canonical> canonical=qontinui-claude-config:<path> blob=<sha1> runner_build=<RUNNER_BUILD_ID> [canonical_sha=<sha12>]
+//! qontinui-provenance: source=<builtin|served|disk_cache|canonical> canonical=qontinui-claude-config:<path> blob=<sha1> runner_build=<RUNNER_BUILD_ID> [canonical_sha=<sha12>] [helpers=<path>:<sha1>,...] [replaced=<path>:<sha1>,...]
 //! ```
+//!
+//! `helpers` is present exactly on a `SKILL.md` whose skill has helper files:
+//! the git blob id of each one as the runner wrote it beside the manifest,
+//! sorted by path. A helper cannot carry a mark of its own, so this is what
+//! tells a helper the user edited from one the runner wrote
+//! (`crate::fleet_skills`). Each path segment is percent-encoded, so a value
+//! never holds a space, a comma or a colon of a file name.
+//!
+//! `replaced` is there only while a pass is changing helper files, or after one
+//! that did not finish: the texts those files may still hold, in the same
+//! spelling, where one path may have several. The manifest is written before its
+//! helpers, so whatever cuts a pass short, the mark knows every text on disk.
 //!
 //! `canonical_sha` is present exactly when `source=canonical`: the body was read
 //! out of the runner's mirror of `qontinui-claude-config` (`crate::canonical_corpus`)
@@ -40,8 +52,10 @@
 //! stamped file inside a git-tracked `.claude/` is a provisioner overwrite
 //! proven by the file itself.
 //!
-//! Its Python twin is `qontinui-claude-config/scripts/lint-command-frontmatter.py`
+//! Its Python twin is `qontinui-claude-config/scripts/lib/provenance_stamp.py`
 //! — a grammar change here is a change there, in the same PR pair.
+
+use std::collections::BTreeMap;
 
 /// The YAML frontmatter key [`with_provenance`] writes at line 2 of every
 /// provisioned markdown file.
@@ -81,14 +95,25 @@ pub(crate) struct ProvenanceLine {
     /// `source=canonical` body was read at. Optional: absent for every other
     /// source.
     pub canonical_sha: Option<String>,
+    /// The blob of each helper file the runner wrote beside this `SKILL.md`,
+    /// keyed by its path as the line spells it (read one with
+    /// [`Self::helper_blob`]). `None`: the line names no helpers, as every line
+    /// of an older build does.
+    pub helpers: Option<BTreeMap<String, String>>,
+    /// The texts an unfinished pass may have left in place of those in
+    /// [`Self::helpers`]: path as the line spells it, and blob.
+    pub replaced: Vec<(String, String)>,
 }
 
 impl ProvenanceLine {
     /// Parse the text after [`PROVENANCE_KEY`]. `None` unless all four
-    /// required fields are present; `canonical_sha` is optional.
+    /// required fields are present; the other fields are optional, but a
+    /// `helpers` or `replaced` value that is not a list this runner writes
+    /// refuses the whole line: somebody changed it.
     fn parse(value: &str) -> Option<Self> {
         let (mut source, mut canonical, mut blob, mut runner_build, mut canonical_sha) =
             (None, None, None, None, None);
+        let (mut helpers, mut replaced) = (None, None);
         for token in value.split_whitespace() {
             let (k, v) = token.split_once('=')?;
             let slot = match k {
@@ -97,6 +122,8 @@ impl ProvenanceLine {
                 "blob" => &mut blob,
                 "runner_build" => &mut runner_build,
                 "canonical_sha" => &mut canonical_sha,
+                "helpers" => &mut helpers,
+                "replaced" => &mut replaced,
                 _ => continue,
             };
             *slot = Some(v.to_string());
@@ -107,8 +134,92 @@ impl ProvenanceLine {
             blob: blob?,
             runner_build: runner_build?,
             canonical_sha,
+            helpers: match helpers {
+                Some(list) => Some(parse_helpers(&list)?),
+                None => None,
+            },
+            replaced: match replaced {
+                Some(list) => parse_blob_list(&list)?,
+                None => Vec::new(),
+            },
         })
     }
+
+    /// The blob this line records for the helper at `rel`, a `/`-separated path
+    /// inside the skill.
+    pub(crate) fn helper_blob(&self, rel: &str) -> Option<&str> {
+        let helpers = self.helpers.as_ref()?;
+        helpers.get(&encode_helper_path(rel)).map(String::as_str)
+    }
+
+    /// Every blob this line gives the helper at `rel`: the recorded one, and
+    /// those an unfinished pass may have left.
+    pub(crate) fn known_blobs(&self, rel: &str) -> Vec<&str> {
+        let spelled = encode_helper_path(rel);
+        let replaced = self.replaced.iter().filter(|(path, _)| *path == spelled);
+        self.helper_blob(rel)
+            .into_iter()
+            .chain(replaced.map(|(_, blob)| blob.as_str()))
+            .collect()
+    }
+
+    /// The path inside the skill of every helper this line records. Each is safe
+    /// to join to the skill's folder: [`is_helper_path`] admitted it.
+    pub(crate) fn helper_paths(&self) -> Vec<String> {
+        self.helpers
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .filter_map(|spelled| decode_helper_path(spelled))
+            .collect()
+    }
+}
+
+/// `rel` as a `helpers=` list spells it: each segment percent-encoded except
+/// for letters, digits and `-_.~`.
+pub(crate) fn encode_helper_path(rel: &str) -> String {
+    let segments: Vec<_> = rel.split('/').map(urlencoding::encode).collect();
+    segments.join("/")
+}
+
+/// The path inside a skill that `spelled` stands for, when it is the one spelling
+/// [`encode_helper_path`] gives that path. With one spelling per path, two items
+/// of a list cannot name one file. A path that leaves the skill is none.
+pub(crate) fn decode_helper_path(spelled: &str) -> Option<String> {
+    let rel = urlencoding::decode(spelled).ok()?;
+    let inside = encode_helper_path(&rel) == spelled
+        && !rel.contains('\0')
+        // `\` and a drive lead out of the folder on Windows; no unit's path has them.
+        && !rel.contains('\\')
+        && rel.as_bytes().get(1) != Some(&b':')
+        && !rel.split('/').any(|s| matches!(s, "" | "." | ".."));
+    inside.then(|| rel.into_owned())
+}
+
+/// True when [`decode_helper_path`] reads `spelled`.
+pub(crate) fn is_helper_path(spelled: &str) -> bool {
+    decode_helper_path(spelled).is_some()
+}
+
+/// Parse a list of `<path>:<blob>` items, comma-separated. `None` for an empty
+/// list or an item of any other shape.
+fn parse_blob_list(list: &str) -> Option<Vec<(String, String)>> {
+    list.split(',')
+        .map(|item| {
+            let (path, blob) = item.split_once(':')?;
+            let well_formed = is_helper_path(path)
+                && blob.len() == 40
+                && blob.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            well_formed.then(|| (path.to_string(), blob.to_string()))
+        })
+        .collect()
+}
+
+/// Parse a `helpers=` value: a [`parse_blob_list`] that repeats no path.
+fn parse_helpers(list: &str) -> Option<BTreeMap<String, String>> {
+    let items = parse_blob_list(list)?;
+    let count = items.len();
+    let helpers: BTreeMap<String, String> = items.into_iter().collect();
+    (helpers.len() == count).then_some(helpers)
 }
 
 /// Why [`provenance_consistent`] refused a file.
@@ -173,6 +284,29 @@ pub(crate) fn with_provenance(
     source: &str,
     canonical_sha: Option<&str>,
 ) -> String {
+    with_provenance_and_helpers(
+        canonical,
+        body,
+        source,
+        canonical_sha,
+        &BTreeMap::new(),
+        &[],
+    )
+}
+
+/// [`with_provenance`] for a `SKILL.md`, naming the blob of each helper file
+/// written beside it: `helpers` maps the helper's `/`-separated path inside the
+/// skill to its blob. `replaced` holds the texts that may still be there in
+/// their place, until the pass has written them all. A key with nothing to say
+/// is left out.
+pub(crate) fn with_provenance_and_helpers(
+    canonical: &str,
+    body: &str,
+    source: &str,
+    canonical_sha: Option<&str>,
+    helpers: &BTreeMap<String, String>,
+    replaced: &[(String, String)],
+) -> String {
     let mut key = format!(
         "{PROVENANCE_KEY} source={source} canonical={canonical} blob={} \
          runner_build={RUNNER_BUILD}",
@@ -181,6 +315,14 @@ pub(crate) fn with_provenance(
     if let Some(sha) = canonical_sha {
         key.push_str(" canonical_sha=");
         key.push_str(sha);
+    }
+    let item = |rel: &str, blob: &str| format!("{}:{blob}", encode_helper_path(rel));
+    let written: Vec<String> = helpers.iter().map(|(rel, blob)| item(rel, blob)).collect();
+    let replaced: Vec<String> = replaced.iter().map(|(rel, blob)| item(rel, blob)).collect();
+    for (name, items) in [("helpers", written), ("replaced", replaced)] {
+        if !items.is_empty() {
+            key.push_str(&format!(" {name}={}", items.join(",")));
+        }
     }
     let (first, rest) = split_first_line(body);
     let opens_block = first == "---\n" || first == "---\r\n";
@@ -234,6 +376,30 @@ pub(crate) fn provenance_consistent(text: &str) -> Result<ProvenanceLine, Proven
             actual,
         })
     }
+}
+
+/// [`provenance_consistent`], where line ends alone are no edit: a checkout or an
+/// editor may have turned the runner's LF into CRLF. Only the provisioners ask
+/// this way, to decide whose file it is.
+pub(crate) fn unedited(text: &str) -> Result<ProvenanceLine, ProvenanceError> {
+    provenance_consistent(text).or_else(|edited| {
+        if text.contains("\r\n") {
+            provenance_consistent(&text.replace("\r\n", "\n")).map_err(|_| edited)
+        } else {
+            Err(edited)
+        }
+    })
+}
+
+/// The mark of the file at `path`, when this runner wrote it there as its copy of
+/// `canonical` and nobody changed it since. `None` for everything else: another
+/// file's text, an edit, no mark, a link, and what cannot be read.
+pub(crate) fn own_mark(path: &std::path::Path, canonical: &str) -> Option<ProvenanceLine> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mark = unedited(&std::fs::read_to_string(path).ok()?).ok()?;
+    (mark.canonical == canonical).then_some(mark)
 }
 
 #[cfg(test)]
@@ -327,6 +493,101 @@ mod tests {
         assert_eq!(provenance_consistent(&builtin).unwrap().canonical_sha, None);
     }
 
+    /// The helper hashes round-trip for any file name, and a changed list
+    /// refuses the line instead of reading as a mark without helpers.
+    #[test]
+    fn helper_blobs_are_rendered_and_parsed_and_a_broken_list_refuses_the_line() {
+        let (one, two) = (git_blob_id(b"one"), git_blob_id(b"two"));
+        let helpers = BTreeMap::from([
+            ("lib/a b,c:d\u{e9}=.sh".to_string(), one.clone()),
+            ("run.sh".to_string(), two.clone()),
+        ]);
+        let canonical = skill_canonical("x");
+        let stamp = |h: &BTreeMap<String, String>| {
+            with_provenance_and_helpers(&canonical, "# x\n", "builtin", None, h, &[])
+        };
+        let written = stamp(&helpers);
+        let line = provenance_consistent(&written).expect("consistent");
+        assert_eq!(
+            line.helper_blob("lib/a b,c:d\u{e9}=.sh"),
+            Some(one.as_str())
+        );
+        assert_eq!(line.helper_blob("run.sh"), Some(two.as_str()));
+        assert_eq!(line.helper_blob("other.sh"), None);
+        assert_eq!(strip_provenance(&written).unwrap().1, "# x\n");
+
+        let without = stamp(&BTreeMap::new());
+        assert_eq!(
+            without,
+            with_provenance(&canonical, "# x\n", "builtin", None)
+        );
+        assert_eq!(provenance_consistent(&without).unwrap().helpers, None);
+
+        let good = format!("run.sh:{two}");
+        for bad in [
+            String::new(),
+            "run.sh".to_string(),
+            "run.sh:12".to_string(),
+            format!("{good},{good}"),
+            format!("{good},"),
+            format!("r\u{e9}n.sh:{two}"),
+            format!("%72un.sh:{two}"),
+            format!("a%2Fb:{two}"),
+            format!("%zz:{two}"),
+            format!("%FF:{two}"),
+            format!("a%00:{two}"),
+            format!("../x:{two}"),
+            format!("/etc/x:{two}"),
+            format!("..%5Cx:{two}"),
+            format!("C%3Ax:{two}"),
+        ] {
+            let broken =
+                stamp(&BTreeMap::from([("run.sh".to_string(), two.clone())])).replace(&good, &bad);
+            assert_eq!(
+                provenance_consistent(&broken),
+                Err(ProvenanceError::Missing),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// An unfinished pass leaves the old texts in the mark beside the new ones,
+    /// more than one for a path if need be, and a changed list refuses the line.
+    #[test]
+    fn replaced_blobs_are_rendered_and_parsed() {
+        let [old, older, new] = [b"old", b"ol2", b"new"].map(|t| git_blob_id(t));
+        let helpers = BTreeMap::from([("a b.sh".to_string(), new.clone())]);
+        let replaced = [&old, &older].map(|blob| ("a b.sh".to_string(), blob.clone()));
+        let canonical = skill_canonical("x");
+        let written =
+            with_provenance_and_helpers(&canonical, "# x\n", "builtin", None, &helpers, &replaced);
+        let line = provenance_consistent(&written).expect("consistent");
+        assert_eq!(line.helper_blob("a b.sh"), Some(new.as_str()));
+        assert_eq!(line.known_blobs("a b.sh"), [&new, &old, &older]);
+        assert_eq!(line.known_blobs("b.sh"), Vec::<&str>::new());
+        assert_eq!(line.helper_paths(), ["a b.sh"]);
+
+        let broken = written.replace(&format!(":{older}"), ":12");
+        assert_eq!(
+            provenance_consistent(&broken),
+            Err(ProvenanceError::Missing)
+        );
+    }
+
+    /// CRLF line ends alone are no edit to the provisioners, whatever the shape
+    /// of the file; a changed word still is.
+    #[test]
+    fn line_ends_alone_are_no_edit() {
+        for body in ["# x\nline\n", "---\nname: x\n---\n# x\nline\n"] {
+            let written = with_provenance(&skill_canonical("x"), body, "builtin", None);
+            let crlf = written.replace('\n', "\r\n");
+            assert!(provenance_consistent(&crlf).is_err(), "proves nothing");
+            assert!(unedited(&written).is_ok());
+            assert!(unedited(&crlf).is_ok());
+            assert!(unedited(&crlf.replace("line", "mine")).is_err());
+        }
+    }
+
     #[test]
     fn the_canonical_paths_name_the_claude_config_file() {
         assert_eq!(
@@ -372,6 +633,10 @@ mod tests {
         canonical: &'static str,
         runner_build: &'static str,
         canonical_sha: Option<&'static str>,
+        /// The helper files, path to blob; empty: the line names none.
+        helpers: &'static [(&'static str, &'static str)],
+        /// What an unfinished pass may have left in their place, in this order.
+        replaced: &'static [(&'static str, &'static str)],
         blob: &'static str,
         stamped: &'static str,
         self_identifies: bool,
@@ -386,6 +651,8 @@ mod tests {
             canonical: "qontinui-claude-config:.claude/commands/kat-a.md",
             runner_build: "kat-build-1",
             canonical_sha: None,
+            helpers: &[],
+            replaced: &[],
             blob: "0a4a3c1294e0123af099d760dd21e33e8c2c967e",
             stamped: "---\nqontinui-provenance: source=builtin canonical=qontinui-claude-config:.claude/commands/kat-a.md blob=0a4a3c1294e0123af099d760dd21e33e8c2c967e runner_build=kat-build-1\ndescription: x\n---\n# body\n",
             self_identifies: true,
@@ -398,6 +665,8 @@ mod tests {
             canonical: "qontinui-claude-config:.claude/commands/kat-b.md",
             runner_build: "kat-build-1",
             canonical_sha: None,
+            helpers: &[],
+            replaced: &[],
             blob: "2b152925f556a5c31ba1b230f20ed4cac50ece1e",
             stamped: "---\nqontinui-provenance: source=served canonical=qontinui-claude-config:.claude/commands/kat-b.md blob=2b152925f556a5c31ba1b230f20ed4cac50ece1e runner_build=kat-build-1\n---\n# body\nline two\n",
             self_identifies: true,
@@ -410,6 +679,8 @@ mod tests {
             canonical: "qontinui-claude-config:.claude/skills/kat-c/SKILL.md",
             runner_build: "kat-build-1",
             canonical_sha: None,
+            helpers: &[],
+            replaced: &[],
             blob: "20ae160aadba27c0431efaf4751df9073849f851",
             stamped: "---\r\nqontinui-provenance: source=builtin canonical=qontinui-claude-config:.claude/skills/kat-c/SKILL.md blob=20ae160aadba27c0431efaf4751df9073849f851 runner_build=kat-build-1\r\nname: kat-c\r\ndescription: y\r\n---\r\n# skill\r\n",
             self_identifies: true,
@@ -422,6 +693,8 @@ mod tests {
             canonical: "qontinui-claude-config:.claude/commands/kat-d.md",
             runner_build: "kat-build-1",
             canonical_sha: Some("0123456789ab"),
+            helpers: &[],
+            replaced: &[],
             blob: "8899feed45cb914271ab8f44968e9043d7cce033",
             stamped: "---\nqontinui-provenance: source=canonical canonical=qontinui-claude-config:.claude/commands/kat-d.md blob=8899feed45cb914271ab8f44968e9043d7cce033 runner_build=kat-build-1 canonical_sha=0123456789ab\n---\n---\n---\n# empty block\n",
             self_identifies: true,
@@ -434,10 +707,49 @@ mod tests {
             canonical: "qontinui-claude-config:.claude/commands/kat-b.md",
             runner_build: "kat-build-1",
             canonical_sha: None,
+            helpers: &[],
+            replaced: &[],
             blob: "2b152925f556a5c31ba1b230f20ed4cac50ece1e",
             stamped: "---\r\nqontinui-provenance: source=served canonical=qontinui-claude-config:.claude/commands/kat-b.md blob=2b152925f556a5c31ba1b230f20ed4cac50ece1e runner_build=kat-build-1\r\n---\r\n# body\r\nline two\r\n",
             self_identifies: false,
             stripped: "# body\r\nline two\r\n",
+        },
+        Kat {
+            name: "f-skill-md-with-helpers",
+            body: Some("---\nname: kat-f\n---\n# skill\n"),
+            source: "canonical",
+            canonical: "qontinui-claude-config:.claude/skills/kat-f/SKILL.md",
+            runner_build: "kat-build-1",
+            canonical_sha: Some("0123456789ab"),
+            helpers: &[
+                ("lib/a b.py", "5626abf0f72e58d7a153368ba57db4c673c0e171"),
+                ("run.sh", "f719efd430d52bcfc8566a43b2eb655688d38871"),
+            ],
+            replaced: &[],
+            blob: "5c76eae4c246b8d503725d7608e6c83a0a194d5d",
+            stamped: "---\nqontinui-provenance: source=canonical canonical=qontinui-claude-config:.claude/skills/kat-f/SKILL.md blob=5c76eae4c246b8d503725d7608e6c83a0a194d5d runner_build=kat-build-1 canonical_sha=0123456789ab helpers=lib/a%20b.py:5626abf0f72e58d7a153368ba57db4c673c0e171,run.sh:f719efd430d52bcfc8566a43b2eb655688d38871\nname: kat-f\n---\n# skill\n",
+            self_identifies: true,
+            stripped: "---\nname: kat-f\n---\n# skill\n",
+        },
+        Kat {
+            name: "f-skill-md-with-helpers and the texts an unfinished pass replaces",
+            body: Some("---\nname: kat-f\n---\n# skill\n"),
+            source: "canonical",
+            canonical: "qontinui-claude-config:.claude/skills/kat-f/SKILL.md",
+            runner_build: "kat-build-1",
+            canonical_sha: Some("0123456789ab"),
+            helpers: &[
+                ("lib/a b.py", "5626abf0f72e58d7a153368ba57db4c673c0e171"),
+                ("run.sh", "f719efd430d52bcfc8566a43b2eb655688d38871"),
+            ],
+            replaced: &[
+                ("lib/a b.py", "1111111111111111111111111111111111111111"),
+                ("lib/a b.py", "2222222222222222222222222222222222222222"),
+            ],
+            blob: "5c76eae4c246b8d503725d7608e6c83a0a194d5d",
+            stamped: "---\nqontinui-provenance: source=canonical canonical=qontinui-claude-config:.claude/skills/kat-f/SKILL.md blob=5c76eae4c246b8d503725d7608e6c83a0a194d5d runner_build=kat-build-1 canonical_sha=0123456789ab helpers=lib/a%20b.py:5626abf0f72e58d7a153368ba57db4c673c0e171,run.sh:f719efd430d52bcfc8566a43b2eb655688d38871 replaced=lib/a%20b.py:1111111111111111111111111111111111111111,lib/a%20b.py:2222222222222222222222222222222222222222\nname: kat-f\n---\n# skill\n",
+            self_identifies: true,
+            stripped: "---\nname: kat-f\n---\n# skill\n",
         },
     ];
 
@@ -450,16 +762,46 @@ mod tests {
             let name = kat.name;
             if let Some(body) = kat.body {
                 assert_eq!(git_blob_id(body.as_bytes()), kat.blob, "{name}: blob");
-                let written = with_provenance(kat.canonical, body, kat.source, kat.canonical_sha)
-                    .replacen(
-                        &format!("runner_build={RUNNER_BUILD}"),
-                        &format!("runner_build={}", kat.runner_build),
-                        1,
-                    );
+                let helpers = kat
+                    .helpers
+                    .iter()
+                    .map(|(rel, blob)| (rel.to_string(), blob.to_string()))
+                    .collect();
+                let replaced: Vec<(String, String)> = kat
+                    .replaced
+                    .iter()
+                    .map(|(rel, blob)| (rel.to_string(), blob.to_string()))
+                    .collect();
+                let written = with_provenance_and_helpers(
+                    kat.canonical,
+                    body,
+                    kat.source,
+                    kat.canonical_sha,
+                    &helpers,
+                    &replaced,
+                )
+                .replacen(
+                    &format!("runner_build={RUNNER_BUILD}"),
+                    &format!("runner_build={}", kat.runner_build),
+                    1,
+                );
                 assert_eq!(written, kat.stamped, "{name}: stamped bytes");
             }
             let (line, stripped) = strip_provenance(kat.stamped).expect(name);
             assert_eq!(stripped, kat.stripped, "{name}: stripped bytes");
+            for (rel, blob) in kat.helpers {
+                assert_eq!(line.helper_blob(rel), Some(*blob), "{name}: {rel}");
+            }
+            let replaced: Vec<(String, String)> = kat
+                .replaced
+                .iter()
+                .map(|(rel, blob)| (encode_helper_path(rel), blob.to_string()))
+                .collect();
+            assert_eq!(
+                line.helpers.as_ref().map_or(0, |h| h.len()),
+                kat.helpers.len(),
+                "{name}: helper count"
+            );
             assert_eq!(
                 line,
                 ProvenanceLine {
@@ -468,6 +810,8 @@ mod tests {
                     blob: kat.blob.to_string(),
                     runner_build: kat.runner_build.to_string(),
                     canonical_sha: kat.canonical_sha.map(str::to_string),
+                    helpers: line.helpers.clone(),
+                    replaced,
                 },
                 "{name}: parsed line"
             );

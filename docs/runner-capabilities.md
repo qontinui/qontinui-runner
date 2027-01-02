@@ -61,7 +61,7 @@ The agent command procedures written into a spawned session's `<cwd>/.claude/com
 The agent SKILLS written into a spawned session's `<cwd>/.claude/skills/<name>/SKILL.md`. Embedded via `include_dir!` — a whole directory tree per skill, helper scripts included — and, since qontinui-web#1071 landed (2026-09-02), optionally REPLACED by name from the account layer. This row is about the WRITE, so it reports `embedded` whenever anything landed and `unresolved` when nothing did; which layer supplied the bodies is the separate `agent_skills_registry` row, exactly as `fleet_commands` and `agent_commands_registry` are split.
 
 - Class: `session_provisioning`
-- Resolved by: `fleet_skills::provision_fleet_skills_into over agent_skills::resolve_registry`
+- Resolved by: `fleet_skills::provision_fleet_skills_with over agent_skills::resolve_registry`
 - Expected rungs: embedded, unresolved
 
 ### 6. `fleet_agents`

@@ -52,20 +52,30 @@
 //! pass's operator-authored, edited or symlinked keep). A line for a disowned
 //! path is pruned although the file is present and untracked, because the file
 //! is no longer the runner's and a person's edit must show in `git status`.
-//! Accepted cost: linked worktrees share one
-//! `info/exclude`, so a path absent in one worktree and present in another can
-//! lose its line until the next pass in the other worktree re-adds it. The
-//! same sharing bounds the disowned guarantee: it holds per PASS, not across
-//! worktrees. A path one worktree disowns (a person's edit there) and a
-//! sibling worktree wrote as the runner's is ONE anchored line, so the
-//! sibling's next pass re-adds it and hides the edit again until the first
-//! worktree's next pass prunes it — the two alternate. One shared file cannot
-//! hold a per-worktree answer; a per-worktree exclude is a separate change. "The
-//! block" is every line from this module's marker up to the next comment line,
-//! so a person's own lines are never touched provided they sit outside it —
-//! before the marker, or under a comment header of their own. (An uncommented
-//! line a person appends at the end of the file joins the block, and is pruned
-//! only on the same evidence.)
+//!
+//! **Files with a mark are asked.** Commands and skills say themselves whether
+//! they are still what the runner wrote ([`Owner`]), so their passes also prune
+//! the line of a file no pass looks at any more (a retired command) once somebody
+//! edited it. Agent definitions carry no mark, so for them only the disowned
+//! paths count.
+//!
+//! **Linked worktrees share one `info/exclude`**, and one line cannot hold an
+//! answer per worktree. So a pass over marked files looks at the same paths in
+//! the repository's other worktrees ([`kept_elsewhere`]): a path that somebody
+//! owns in any of them gets no line, and loses the one it has. Showing one of the
+//! runner's files is better than hiding one of the user's, so a look that gave no
+//! answer adds no line either; it takes none away. Two costs are accepted. A path
+//! absent in one worktree and present in another can lose its line until the next
+//! pass in the other worktree re-adds it. And for agent definitions the disowned
+//! guarantee holds per PASS: a sibling worktree's pass re-adds the line of a
+//! definition somebody edited here, until this worktree's next pass prunes it.
+//!
+//! "The block" is every line from this module's marker up to the next comment
+//! line, which is its own end line ([`PROVISIONED_EXCLUDE_END`]), so a line a
+//! person appends to the file falls outside it and is never touched. The blocks of
+//! older builds have no end: a line appended after one reads as part of it. In
+//! such a block the line of a file that is not the runner's goes only when the
+//! runner bundles or once bundled that name, or the file has one of its marks.
 //!
 //! The exclude file is resolved with `git rev-parse --git-path info/exclude`,
 //! so a linked worktree writes to its COMMON dir's `info/exclude` (the one git
@@ -105,7 +115,7 @@ use crate::provision_guard::TrackedPaths;
 /// One block serves every provisioner — commands, skills AND subagent
 /// definitions (`.claude/agents`) — although the text names only the first two.
 /// The text is NOT updated to match: a block is found by exact string match on
-/// this marker ([`block_lines`], [`update_exclude`]), so a renamed marker would
+/// this marker ([`in_blocks`], [`update_exclude`]), so a renamed marker would
 /// strand every block already written on every box, its lines never pruned.
 pub(crate) const PROVISIONED_EXCLUDE_MARKER: &str =
     "# qontinui-runner: provisioned .claude commands/skills (auto-excluded, per path)";
@@ -118,6 +128,38 @@ pub(crate) const PROVISIONED_EXCLUDE_MARKER: &str =
 /// unanchored roster the tree publisher writes into the primaries it walks.
 pub(crate) const WORKDIR_ARTIFACT_EXCLUDE_MARKER: &str =
     "# qontinui-runner: coord-mcp workdir artifacts (auto-excluded where written)";
+
+/// The end line of each block under [`PROVISIONED_EXCLUDE_MARKER`]. A block of an
+/// older build has none.
+pub(crate) const PROVISIONED_EXCLUDE_END: &str = "# qontinui-runner: end of provisioned paths";
+
+/// How files that carry a mark say whose they are. Each question is about a file or
+/// folder (the second path) under a provisioned root (the first).
+#[derive(Clone, Copy)]
+pub(crate) struct Owner {
+    /// Is it still exactly what the runner wrote there? `false` also when that
+    /// cannot be told. The third path is the root of this pass's own copy, when
+    /// another worktree is asked about: the same bytes as there need no more look.
+    pub(crate) is_ours: fn(&Path, &Path, Option<&Path>) -> bool,
+    /// Did the runner ever write something there, whoever's it is now?
+    pub(crate) was_ours: fn(&Path, &Path) -> bool,
+}
+
+/// True when both paths are regular files with the same bytes. Two sizes that
+/// differ answer that without a read.
+pub(crate) fn same_bytes(a: &Path, b: &Path) -> bool {
+    let size = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file().then(|| meta.len())
+    };
+    size(a).is_some_and(|n| size(b) == Some(n))
+        && std::fs::read(a).is_ok_and(|bytes| std::fs::read(b).is_ok_and(|other| bytes == other))
+}
+
+/// How long [`kept_elsewhere`] may look at files before it gives no answer. The
+/// pass runs while a session starts. Comparing some thousand small files takes
+/// well under a second; a slow mount must not hold the start up.
+const ELSEWHERE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Compute the exclude entries for one provisioning pass, relative to the
 /// provisioned root (`.claude/commands`, `.claude/skills` or `.claude/agents`).
@@ -208,8 +250,9 @@ fn unescape(pattern: &str) -> String {
 /// it), absent from disk — which is also every path held back as
 /// `RootVersioned` — or one of `disowned`: a path, relative to `base`, that
 /// this pass held back as somebody else's file, so its line must not keep
-/// hiding it although the file is present and untracked. Only ever asked about
-/// lines inside this module's own marker block (see [`update_exclude`]).
+/// hiding it although the file is present and untracked — or one that
+/// `is_somebodys`. Only ever asked about lines inside this module's own marker
+/// block (see [`update_exclude`]).
 fn is_stale(
     line: &str,
     root_pattern: &str,
@@ -217,6 +260,7 @@ fn is_stale(
     base: &Path,
     disowned: &[PathBuf],
     tracked: &TrackedPaths,
+    is_somebodys: impl Fn(&Path) -> bool,
 ) -> bool {
     let Some(rest) = line.strip_prefix(root_pattern) else {
         return false;
@@ -241,7 +285,75 @@ fn is_stale(
         Some(dir) => (Path::new(dir), tracked.tracks_any_under(Path::new(dir))),
         None => (Path::new(rel.as_str()), tracked.contains(Path::new(&rel))),
     };
-    is_tracked || disowned.iter().any(|d| d == rel_path) || !base.join(rel_path).exists()
+    is_tracked
+        || disowned.iter().any(|d| d == rel_path)
+        || !base.join(rel_path).exists()
+        || is_somebodys(rel_path)
+}
+
+/// Which of `entries` (as [`entries_for`] gives them, under `base`) somebody owns
+/// at the same place in another worktree of this repository, and how many of the
+/// entries were looked at in every worktree within `limit`. `prefix` is `base`
+/// relative to its work tree.
+///
+/// A file is somebody's there when it exists and `owner` does not say it is the
+/// runner's. That includes one a branch of another worktree tracks, if it has no
+/// mark: then this worktree shows the runner's file as untracked.
+fn kept_elsewhere(
+    base: &Path,
+    prefix: &str,
+    entries: &[String],
+    owner: Owner,
+    limit: std::time::Duration,
+) -> (Vec<PathBuf>, usize) {
+    let deadline = std::time::Instant::now() + limit;
+    let mut kept: Vec<PathBuf> = Vec::new();
+    let listed =
+        crate::provision_guard::run_bounded_git(base, &["worktree", "list", "--porcelain"])
+            .map_err(|cause| cause.to_string())
+            .and_then(|out| String::from_utf8(out).map_err(|e| e.to_string()));
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(cause) => {
+            warn!(
+                base = %base.display(),
+                %cause,
+                "the repository's other worktrees could not be listed; no exclude line is added"
+            );
+            return (kept, 0);
+        }
+    };
+    let here = base.canonicalize().ok();
+    let others: Vec<PathBuf> = listed
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(|worktree| Path::new(worktree).join(prefix))
+        // Most worktrees never had a session, so they have no such folder.
+        .filter(|there| there.is_dir() && there.canonicalize().ok() != here)
+        .collect();
+    for (looked_at, entry) in entries.iter().enumerate() {
+        let relative = Path::new(entry.trim_end_matches('/'));
+        for there in &others {
+            if std::time::Instant::now() >= deadline {
+                warn!(
+                    base = %base.display(),
+                    "looking at the repository's other worktrees took longer than {limit:?}; \
+                     {looked_at} of {} path(s) get an exclude line",
+                    entries.len()
+                );
+                return (kept, looked_at);
+            }
+            let absent = matches!(
+                std::fs::symlink_metadata(there.join(relative)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            if !absent && !(owner.is_ours)(there, relative, Some(base)) {
+                kept.push(relative.to_path_buf());
+                break;
+            }
+        }
+    }
+    (kept, entries.len())
 }
 
 /// Where `base`'s repository keeps its `info/exclude`, and `base`'s path
@@ -310,23 +422,25 @@ fn parse_git_path_answer<'a>(
     Some((exclude, prefix.to_string()))
 }
 
-/// The trimmed, non-comment lines INSIDE `marker`'s blocks: from each
-/// `marker` line to the next comment line. Only these are candidates for
-/// pruning, so a person's own line naming the same path, and another writer's
-/// block (including this module's other marker), are never removed.
-fn block_lines<'a>(existing: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-    let mut in_block = false;
-    existing.lines().filter_map(move |line| {
-        let t = line.trim();
-        if t.starts_with('#') {
-            in_block = t == marker;
-            None
-        } else if in_block {
-            Some(t)
+/// For each line of `text`: `None` outside `marker`'s blocks, otherwise whether its
+/// block has an end line. A block goes from a `marker` line to the next comment
+/// line. Only lines inside are candidates for pruning, so a person's own line
+/// naming the same path, and another writer's block (including this module's other
+/// marker), are never removed.
+fn in_blocks(text: &str, marker: &str) -> Vec<Option<bool>> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let mut block = None;
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with('#') {
+            let end = lines.iter().skip(i + 1).find(|l| l.starts_with('#'));
+            block = (*line == marker).then(|| end == Some(&PROVISIONED_EXCLUDE_END));
+            out.push(None);
         } else {
-            None
+            out.push(block);
         }
-    })
+    }
+    out
 }
 
 /// Bring `exclude_path` up to date: drop every line `stale` flags inside
@@ -334,7 +448,8 @@ fn block_lines<'a>(existing: &'a str, marker: &'a str) -> impl Iterator<Item = &
 /// present as a whole (trimmed) line, under `marker`. Returns
 /// `(appended, pruned)`. `marker` is [`PROVISIONED_EXCLUDE_MARKER`] for the
 /// provisioners and [`WORKDIR_ARTIFACT_EXCLUDE_MARKER`] for the workdir
-/// artifacts; each pass prunes only inside its own marker's blocks.
+/// artifacts; each pass prunes only inside its own marker's blocks. `stale` is told
+/// whether the line's block has an end line.
 ///
 /// Holds [`crate::fleet::info_exclude_lock`] across the whole
 /// read-modify-write, like every other in-process writer of an
@@ -355,26 +470,26 @@ fn update_exclude(
     exclude_path: &Path,
     marker: &str,
     patterns: &[String],
-    stale: impl Fn(&str) -> bool,
+    stale: impl Fn(&str, bool) -> bool,
 ) -> std::io::Result<(usize, usize)> {
     let judged_stale: std::collections::HashSet<String> = {
         let unlocked =
             crate::fleet::read_info_exclude(exclude_path).map_err(std::io::Error::other)?;
-        block_lines(&unlocked, marker)
-            .filter(|t| stale(t))
-            .map(str::to_string)
+        unlocked
+            .lines()
+            .map(str::trim)
+            .zip(in_blocks(&unlocked, marker))
+            .filter(|(t, block)| block.is_some_and(|ended| stale(t, ended)))
+            .map(|(t, _)| t.to_string())
             .collect()
     };
     let _excl = crate::fleet::info_exclude_lock();
     let existing = crate::fleet::read_info_exclude(exclude_path).map_err(std::io::Error::other)?;
-    let mut in_block = false;
     let mut kept: Vec<&str> = Vec::new();
     let mut pruned = 0usize;
-    for line in existing.lines() {
+    for (line, block) in existing.lines().zip(in_blocks(&existing, marker)) {
         let t = line.trim();
-        if t.starts_with('#') {
-            in_block = t == marker;
-        } else if in_block && judged_stale.contains(t) && stale(t) {
+        if block.is_some_and(|ended| judged_stale.contains(t) && stale(t, ended)) {
             pruned += 1;
             continue;
         }
@@ -392,18 +507,25 @@ fn update_exclude(
     // Appended lines land at the END of the file, so they belong to this
     // module's block only if the last comment header there is its marker;
     // otherwise (no block yet, or another writer's block follows it) open a
-    // new one, so later passes can still prune what they appended.
+    // new one, so later passes can still prune what they appended. A block of
+    // provisioned paths is always a new one with its own end, so that what a
+    // person appends next is no part of it.
+    let ends = marker == PROVISIONED_EXCLUDE_MARKER && !missing.is_empty();
     let last_header = kept
         .iter()
         .rev()
         .map(|l| l.trim())
         .find(|t| t.starts_with('#'));
-    if last_header != Some(marker) && !missing.is_empty() {
+    if ends || (last_header != Some(marker) && !missing.is_empty()) {
         chunk.push_str(marker);
         chunk.push('\n');
     }
     for p in &missing {
         chunk.push_str(p);
+        chunk.push('\n');
+    }
+    if ends {
+        chunk.push_str(PROVISIONED_EXCLUDE_END);
         chunk.push('\n');
     }
     if let Some(parent) = exclude_path.parent() {
@@ -418,8 +540,10 @@ fn update_exclude(
         // added once and is NOT re-added: its restore then reads the checkout
         // as Dirty and keeps it, which is the safe side.
         // A marker left with no entry under it (every line of its block was
-        // pruned) is dropped too, so repeated prunes do not pile up headers.
+        // pruned) is dropped too, with its end line, so repeated prunes do not pile
+        // up headers.
         let mut lines: Vec<&str> = Vec::with_capacity(kept.len());
+        let mut marker_dropped = false;
         for (i, line) in kept.iter().enumerate() {
             let is_empty_marker = line.trim() == marker
                 && kept[i + 1..]
@@ -427,7 +551,11 @@ fn update_exclude(
                     .map(|l| l.trim())
                     .find(|t| !t.is_empty())
                     .is_none_or(|t| t.starts_with('#'));
-            if !is_empty_marker {
+            let is_its_end = marker_dropped && line.trim() == PROVISIONED_EXCLUDE_END;
+            if line.trim().starts_with('#') {
+                marker_dropped = is_empty_marker;
+            }
+            if !is_empty_marker && !is_its_end {
                 lines.push(line);
             }
         }
@@ -483,8 +611,9 @@ fn update_exclude(
 /// `written` are paths relative to `base`; `disowned` are paths relative to
 /// `base` the pass held back because a person owns the file there (it kept an
 /// operator-authored, edited or symlinked destination rather than overwrite
-/// it), so a line an earlier pass wrote for one is pruned; a provisioner that
-/// overwrites edits passes `&[]`. A path in both is treated as written.
+/// it), so a line an earlier pass wrote for one is pruned. A path in both is
+/// treated as written. `owner` is how a file under `base` says whose it is, for the
+/// kinds of file that can (see the module doc).
 /// `tracked` is the probe the pass already ran over `base` BEFORE writing.
 /// Best-effort: never panics, never propagates — see the module doc.
 pub(crate) fn exclude_written_paths(
@@ -493,6 +622,7 @@ pub(crate) fn exclude_written_paths(
     written: &[PathBuf],
     disowned: &[PathBuf],
     tracked: &TrackedPaths,
+    owner: Option<Owner>,
 ) {
     // Not answered: outside a work tree (nothing to exclude in), or an
     // unanswered probe inside one (nothing says what is tracked). The guard
@@ -512,7 +642,20 @@ pub(crate) fn exclude_written_paths(
     let Some(root_pattern) = escape_pattern(&prefix) else {
         return;
     };
-    let patterns: Vec<String> = entries_for(written, tracked)
+    let mut entries = entries_for(written, tracked);
+    let (elsewhere, looked_at) = match owner {
+        Some(owner) if !entries.is_empty() => {
+            kept_elsewhere(base, &prefix, &entries, owner, ELSEWHERE_LIMIT)
+        }
+        _ => (Vec::new(), entries.len()),
+    };
+    entries.truncate(looked_at);
+    entries.retain(|e| {
+        let relative = Path::new(e.trim_end_matches('/'));
+        !elsewhere.iter().any(|k| k == relative)
+    });
+    let disowned = [disowned, &elsewhere].concat();
+    let patterns: Vec<String> = entries
         .iter()
         .filter_map(|e| escape_pattern(&format!("{prefix}{e}")))
         .collect();
@@ -523,7 +666,21 @@ pub(crate) fn exclude_written_paths(
         &exclude_path,
         PROVISIONED_EXCLUDE_MARKER,
         &patterns,
-        |line| is_stale(line, &root_pattern, &current, base, disowned, tracked),
+        |line, ended| {
+            is_stale(
+                line,
+                &root_pattern,
+                &current,
+                base,
+                &disowned,
+                tracked,
+                |path| {
+                    owner.is_some_and(|o| {
+                        !(o.is_ours)(base, path, None) && (ended || (o.was_ours)(base, path))
+                    })
+                },
+            )
+        },
     ) {
         Ok((0, 0)) => {}
         Ok((added, pruned)) => info!(
@@ -536,6 +693,40 @@ pub(crate) fn exclude_written_paths(
              continuing; the checkout may read dirty with untracked .claude paths",
             exclude_path.display()
         ),
+    }
+}
+
+/// Keep the temporary files of an atomic write
+/// ([`crate::fleet_agents::temp_file_beside`]) under `base` out of `git status`.
+/// A pass removes its own; one that a crash leaves behind stays on disk.
+///
+/// The provisioners call this BEFORE their first write, so the line is there when
+/// the crash comes. It is a pattern of its own rather than one path per file: it
+/// also holds inside a skill folder that loses its line because the user edited
+/// the skill. [`is_stale`] never prunes a pattern. Best-effort, like
+/// [`exclude_written_paths`].
+pub(crate) fn hide_temp_files(provisioner: &str, base: &Path, tracked: &TrackedPaths) {
+    if !tracked.is_answered() {
+        return;
+    }
+    let Some((exclude_path, prefix)) = resolve_exclude(provisioner, base) else {
+        return;
+    };
+    let Some(root) = escape_pattern(&prefix).filter(|_| !prefix.is_empty()) else {
+        return;
+    };
+    let random = "?".repeat(crate::fleet_agents::TEMP_RANDOM_LEN);
+    let pattern = format!("{root}**/.*.{random}.tmp");
+    if let Err(e) = update_exclude(
+        &exclude_path,
+        PROVISIONED_EXCLUDE_MARKER,
+        &[pattern],
+        |_, _| false,
+    ) {
+        warn!(
+            "{provisioner}: could not exclude temporary files in {} ({e}); continuing",
+            exclude_path.display()
+        );
     }
 }
 
@@ -738,7 +929,7 @@ pub(crate) fn exclude_workdir_artifacts(
         &exclude_path,
         WORKDIR_ARTIFACT_EXCLUDE_MARKER,
         &lines,
-        |_| false,
+        |_, _| false,
     ) {
         Ok((0, _)) => WorkdirExclude::Excluded(0),
         Ok((added, _)) => {
@@ -882,7 +1073,7 @@ mod tests {
             write(&base.join(f), "x\n");
             written.push(PathBuf::from(f));
         }
-        exclude_written_paths("test", base, &written, &[], &tracked);
+        exclude_written_paths("test", base, &written, &[], &tracked, None);
     }
 
     #[test]
@@ -1118,6 +1309,7 @@ mod tests {
             &[PathBuf::from("rewritten.md")],
             &[PathBuf::from("edited.md"), PathBuf::from("rewritten.md")],
             &tracked,
+            None,
         );
 
         let lines = exclude_lines(tmp.path());
@@ -1142,6 +1334,95 @@ mod tests {
             "?? .claude/agents/edited.md\n",
             "the person's edit is visible again"
         );
+    }
+
+    /// The look at the other worktrees finds the file somebody changed there, and
+    /// says so when it did not get through or git did not answer: then the pass
+    /// adds no line and takes none away.
+    #[test]
+    fn an_unfinished_look_at_other_worktrees_adds_no_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (main, linked) = linked_worktree(tmp.path());
+        let prefix = ".claude/commands/";
+        let [here, there] = [&main, &linked].map(|w| w.join(prefix));
+        for name in ["a.md", "b.md"] {
+            write(&here.join(name), "runner\n");
+            write(&there.join(name), "runner\n");
+        }
+        write(&there.join("b.md"), "mine\n");
+        let owner = Owner {
+            is_ours: |root, rel, _| {
+                std::fs::read_to_string(root.join(rel)).is_ok_and(|t| t == "runner\n")
+            },
+            was_ours: |_, _| true,
+        };
+        let entries = ["a.md", "b.md", "c.md"].map(str::to_string);
+        let look = |base: &Path, limit| kept_elsewhere(base, prefix, &entries, owner, limit);
+
+        assert_eq!(
+            look(&here, ELSEWHERE_LIMIT),
+            (vec![PathBuf::from("b.md")], 3)
+        );
+        assert_eq!(look(&here, std::time::Duration::ZERO), (vec![], 0));
+        let no_repo = tmp.path().join("plain");
+        std::fs::create_dir_all(&no_repo).unwrap();
+        assert_not_in_any_repo(&no_repo);
+        assert_eq!(look(&no_repo, ELSEWHERE_LIMIT), (vec![], 0));
+
+        // The whole pass: a line for what is the runner's in both, none otherwise.
+        let tracked = TrackedPaths::probe(&here);
+        let a = [PathBuf::from("a.md")];
+        exclude_written_paths("test", &here, &a, &[], &tracked, Some(owner));
+        let line = format!("/{prefix}a.md");
+        assert!(exclude_lines(&main).contains(&line));
+        write(&there.join("a.md"), "mine\n");
+        exclude_written_paths("test", &here, &a, &[], &tracked, Some(owner));
+        assert!(!exclude_lines(&main).contains(&line));
+    }
+
+    /// What a person appends to the file falls outside the runner's block: no pass
+    /// takes their line away, although the file it names is not the runner's. Their
+    /// line in a block of an older build, which has no end, goes only for a name the
+    /// runner once wrote.
+    #[test]
+    fn a_line_a_person_appends_stays() {
+        let owner = Owner {
+            is_ours: |_, rel, _| rel == Path::new("a.md"),
+            was_ours: |_, rel| rel == Path::new("once.md"),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        let commands = tmp.path().join(".claude").join("commands");
+        for name in ["a.md", "private.md", "once.md"] {
+            write(&commands.join(name), "x\n");
+        }
+        let exclude = tmp.path().join(".git").join("info").join("exclude");
+        let tracked = TrackedPaths::probe(&commands);
+        let pass = || {
+            let a = [PathBuf::from("a.md")];
+            exclude_written_paths("test", &commands, &a, &[], &tracked, Some(owner));
+            exclude_lines(tmp.path())
+        };
+        let [private, once] = ["private.md", "once.md"].map(|n| format!("/.claude/commands/{n}"));
+
+        pass();
+        let mut text = std::fs::read_to_string(&exclude).unwrap();
+        text.push_str(&format!("{private}\n{once}\n"));
+        write(&exclude, &text);
+        let lines = pass();
+        assert!(
+            lines.contains(&private) && lines.contains(&once),
+            "{lines:?}"
+        );
+
+        let old_block = format!("{PROVISIONED_EXCLUDE_MARKER}\n{once}\n{private}\n");
+        write(&exclude, &old_block);
+        let lines = pass();
+        assert!(
+            lines.contains(&private) && !lines.contains(&once),
+            "{lines:?}"
+        );
+        assert_eq!(pass(), lines, "a second pass changes nothing");
     }
 
     #[test]
@@ -1267,7 +1548,7 @@ mod tests {
             let exclude = exclude.clone();
             std::thread::spawn(move || {
                 started_tx.send(()).unwrap();
-                update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |line| {
+                update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |line, _| {
                     line == "/gone"
                 })
             })
@@ -1323,7 +1604,7 @@ mod tests {
             &exclude,
             PROVISIONED_EXCLUDE_MARKER,
             &["/.claude/commands/gate.md".to_string()],
-            |_| true,
+            |_, _| true,
         );
         assert!(res.is_err(), "{res:?}");
         assert_eq!(std::fs::read(&exclude).unwrap(), bytes);
@@ -1340,7 +1621,7 @@ mod tests {
         write(&exclude, &seeded);
         // Stale at the unlocked judgement, present again by the locked one.
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let res = update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |line| {
+        let res = update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |line, _| {
             line == "/back" && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
         });
         assert_eq!(res.unwrap(), (0, 0));
@@ -1371,7 +1652,14 @@ mod tests {
         // b.md goes away, so the next pass prunes its line: a whole-file rewrite.
         std::fs::remove_file(commands.join("b.md")).unwrap();
         let tracked = TrackedPaths::probe(&commands);
-        exclude_written_paths("test", &commands, &[PathBuf::from("a.md")], &[], &tracked);
+        exclude_written_paths(
+            "test",
+            &commands,
+            &[PathBuf::from("a.md")],
+            &[],
+            &tracked,
+            None,
+        );
         let pruned = std::fs::read_to_string(&exclude).unwrap();
         assert!(!pruned.contains("/.claude/commands/b.md"), "{pruned:?}");
         assert!(pruned.contains("/.claude/commands/a.md"), "{pruned:?}");
@@ -1417,6 +1705,7 @@ mod tests {
                 "/keep".to_string(),
                 PROVISIONED_EXCLUDE_MARKER.to_string(),
                 "/.claude/commands/a.md".to_string(),
+                PROVISIONED_EXCLUDE_END.to_string(),
             ]
         );
     }
@@ -1591,7 +1880,7 @@ mod tests {
                  {WORKDIR_ARTIFACT_EXCLUDE_MARKER}\n/{CRUMB}\n/{CRUMB_TMP}\n"
             ),
         );
-        let res = update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |_| true);
+        let res = update_exclude(&exclude, PROVISIONED_EXCLUDE_MARKER, &[], |_, _| true);
         assert_eq!(res.unwrap(), (0, 1));
         let lines: Vec<String> = std::fs::read_to_string(&exclude)
             .unwrap()

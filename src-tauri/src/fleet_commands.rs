@@ -62,10 +62,12 @@ use tracing::{info, warn};
 
 use crate::agent_commands::AgentCommandRegistry;
 use crate::capability_manifest::{self, CapabilityObservation, ProvisionReport};
+use crate::fleet_agents::{Refreshed, CHANGED_DURING_PASS};
 use crate::provenance::{
-    command_canonical, provenance_consistent, strip_provenance, with_provenance, ProvenanceError,
+    command_canonical, own_mark, strip_provenance, unedited, with_provenance, ProvenanceError,
     ProvenanceLine,
 };
+use crate::provision_exclude::{same_bytes, Owner};
 
 /// `/vet-plan` procedure, bundled into the binary. Vendored from
 /// qontinui-claude-config `.claude/commands/vet-plan.md` (canonical) — edit it
@@ -404,12 +406,12 @@ pub(crate) const FLEET_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// What a destination that ALREADY EXISTS says about itself, read back from its
-/// own provenance line just before [`provision_fleet_commands_into`] overwrites
-/// it.
+/// own provenance line, which decides whether [`provision_fleet_commands_into`]
+/// may overwrite it.
 ///
-/// This is the production reader of [`provenance_consistent`]. Without it the
+/// This is the production reader of [`unedited`]. Without it the
 /// whole reader half of the provenance feature — [`ProvenanceLine`],
-/// [`ProvenanceError`], [`strip_provenance`], [`provenance_consistent`] — is
+/// [`ProvenanceError`], [`strip_provenance`], [`unedited`] — is
 /// reachable only from tests, and the module doc's claim that a provisioned
 /// file "is checkable on its own" holds only for a reader willing to hand-roll
 /// the `git hash-object` pipeline that doc spells out.
@@ -417,17 +419,67 @@ pub(crate) const FLEET_COMMANDS: &[(&str, &str)] = &[
 enum Existing {
     /// A runner wrote it and nothing has touched it since: the body still
     /// hashes to the blob its own line records. Replacing it loses nothing, so
-    /// this is the silent, overwhelmingly common case.
-    Pristine,
-    /// A runner wrote it and it was EDITED afterwards. The overwrite below
-    /// discards that edit.
+    /// this is the silent, overwhelmingly common case. `canonical` is the file it
+    /// is a copy of, which another name than its own says the user put it there.
+    Pristine { canonical: String },
+    /// A runner wrote it and it was EDITED afterwards, so it is kept.
     Edited(Box<EditedFile>),
     /// No well-formed provenance line: a pre-provenance runner build wrote it,
     /// or something that is not this provisioner did.
     Unstamped,
 }
 
-/// The fields worth naming when an edited file is replaced.
+/// Commands this binary bundled once and no longer does: every other name in the
+/// history of `src/fleet_commands/`. Add a name here when its file is removed.
+const RETIRED_COMMANDS: &[&str] = &[
+    "auto-fix",
+    "coordinate",
+    "create-tutorial",
+    "debug",
+    "debug-loop",
+    "find-misplaced",
+    "manual-test-coord",
+    "manual-test-coord-loop",
+    "merge-train-steward",
+    "mobile-dev",
+    "mobile-verify",
+    "mtc",
+    "organize-notes",
+    "publish-runner",
+    "qa",
+    "reflect-ui-bridge",
+    "resume-foreign",
+    "review-logs",
+    "scout",
+    "symbol-claims-warn",
+    "test-ui-bridge",
+    "ufix",
+    "verify-web",
+];
+
+/// Whose a file in the commands folder is, for the exclude pass.
+const OWNER: Owner = Owner { is_ours, was_ours };
+
+/// Is `relative` (`<name>.md`, under `commands_dir`) a command this runner wrote
+/// there and nobody changed since?
+fn is_ours(commands_dir: &Path, relative: &Path, written_to: Option<&Path>) -> bool {
+    let path = commands_dir.join(relative);
+    let name = relative.to_str().and_then(|file| file.strip_suffix(".md"));
+    written_to.is_some_and(|here| same_bytes(&path, &here.join(relative)))
+        || name.is_some_and(|name| own_mark(&path, &command_canonical(name)).is_some())
+}
+
+/// Did this runner ever write `relative`? It bundles the name or once did, or the
+/// file has a mark, intact or not.
+fn was_ours(commands_dir: &Path, relative: &Path) -> bool {
+    let name = relative.to_str().and_then(|file| file.strip_suffix(".md"));
+    name.is_some_and(|name| {
+        RETIRED_COMMANDS.contains(&name) || FLEET_COMMANDS.iter().any(|(n, _)| *n == name)
+    }) || std::fs::read_to_string(commands_dir.join(relative))
+        .is_ok_and(|text| strip_provenance(&text).is_some())
+}
+
+/// The fields worth naming when an edited file is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EditedFile {
     /// Which rung supplied the bytes that were written (`CommandSource`).
@@ -446,18 +498,19 @@ struct EditedFile {
 /// Classify an existing destination. `None` when there is nothing to classify —
 /// the path does not exist, or is unreadable as UTF-8.
 ///
-/// Fail-soft on purpose, exactly as `TrackedPaths::probe` is: every read error
-/// resolves to `None`, i.e. to writing exactly as before. Reading a file back
-/// is a logging concern and must never turn a provisioning pass into a failed
-/// session spawn.
+/// Fail-soft on purpose: a read error resolves to `None` and never fails a
+/// session spawn. What `None` means for the file is [`users_own`]'s to say: one
+/// that is there and cannot be read is kept.
 fn classify_existing(dst: &Path) -> Option<Existing> {
     let text = std::fs::read_to_string(dst).ok()?;
-    match provenance_consistent(&text) {
-        Ok(_) => Some(Existing::Pristine),
+    match unedited(&text) {
+        Ok(mark) => Some(Existing::Pristine {
+            canonical: mark.canonical,
+        }),
         Err(ProvenanceError::Missing) => Some(Existing::Unstamped),
         Err(ProvenanceError::BlobMismatch { recorded, actual }) => {
             // The error deliberately carries only the two blobs, so re-read the
-            // line for the rest. It parsed once inside `provenance_consistent`,
+            // line for the rest. It parsed once inside `unedited`,
             // so the fallback is unreachable; it keeps the classifier total
             // rather than panicking inside a fail-soft provisioner.
             let line = strip_provenance(&text)
@@ -468,6 +521,8 @@ fn classify_existing(dst: &Path) -> Option<Existing> {
                     blob: String::new(),
                     runner_build: String::new(),
                     canonical_sha: None,
+                    helpers: None,
+                    replaced: Vec::new(),
                 });
             Some(Existing::Edited(Box::new(EditedFile {
                 source: line.source,
@@ -478,6 +533,40 @@ fn classify_existing(dst: &Path) -> Option<Existing> {
             })))
         }
     }
+}
+
+/// Why the file at `dst` belongs to the user and must be kept, or `None` when
+/// this runner may write it: nothing is there, this runner wrote exactly what is
+/// there as its copy of `canonical`, or it already reads as `shipped`.
+pub(crate) fn users_own(
+    dst: &Path,
+    canonical: &str,
+    shipped: &str,
+) -> Option<capability_manifest::SkipReason> {
+    let is_file = match std::fs::symlink_metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => false,
+        Ok(meta) => meta.is_file(),
+    };
+    let why = match classify_existing(dst) {
+        _ if !is_file => "it is not a regular file, or could not be inspected".to_string(),
+        Some(Existing::Pristine { canonical: c }) if c == canonical => return None,
+        // The user copied one of the runner's files over this name.
+        Some(Existing::Pristine { canonical: c }) => format!("it is a copy of {c}"),
+        Some(Existing::Unstamped)
+            if std::fs::read_to_string(dst).is_ok_and(|t| t.replace("\r\n", "\n") == shipped) =>
+        {
+            return None
+        }
+        Some(Existing::Unstamped) => "it carries no mark of this runner".to_string(),
+        Some(Existing::Edited(e)) => format!(
+            "runner build {} wrote it from the {} body as blob {} and it was edited afterwards \
+             (now {}); the maintained copy is {}",
+            e.runner_build, e.source, e.recorded, e.actual, e.canonical
+        ),
+        None => "it could not be read".to_string(),
+    };
+    Some(capability_manifest::SkipReason::OperatorAuthored(why))
 }
 
 /// Provision the resolved agent commands into `<workdir>/.claude/commands/` so
@@ -495,10 +584,11 @@ fn classify_existing(dst: &Path) -> Option<Existing> {
 /// too: a failed fetch, a rejected credential, a malformed override, or a
 /// broken cache each degrade one step and warn, never propagate.
 ///
-/// Idempotent, and existing files are overwritten — EXCEPT where the
-/// destination is already tracked by the enclosing git repository, or the
-/// tracked-file probe could not answer inside one; both are skipped (see
-/// [`provision_fleet_commands_into`] and [`crate::provision_guard`]).
+/// Idempotent: a file this runner wrote is refreshed. A file of the user's own,
+/// or one they edited, is kept ([`users_own`]), and so is a destination that is
+/// tracked by the enclosing git repository, or where the tracked-file probe could
+/// not answer inside one (see [`provision_fleet_commands_into`] and
+/// [`crate::provision_guard`]).
 pub(crate) fn provision_fleet_commands_for_session(workdir: &str) {
     let registry = crate::agent_commands::resolve_registry();
     let commands_dir = Path::new(workdir).join(".claude").join("commands");
@@ -551,10 +641,11 @@ pub(crate) fn provision_fleet_commands_for_session(workdir: &str) {
 /// Each body is written through [`with_provenance`], so the file on disk is
 /// the resolved body plus one `qontinui-provenance:` frontmatter line.
 ///
-/// Idempotent (a second pass over the same dir overwrites rather than errors),
-/// with ONE exception: a destination that already exists AND is tracked in the
-/// enclosing git repository is skipped, logged at `info!`, and counted in
-/// [`ProvisionReport::skipped`] WITH its reason. Spawning a session with such a
+/// Idempotent (a second pass over the same dir refreshes what the first wrote),
+/// with TWO exceptions, each logged at `info!` and counted in
+/// [`ProvisionReport::skipped`] WITH its reason: a file that is the user's own
+/// ([`users_own`]), and a destination that already exists AND is tracked in the
+/// enclosing git repository. Spawning a session with such a
 /// checkout as its cwd
 /// used to replace the repo's own content with the binary's embedded copy and
 /// leave the tree dirty.
@@ -599,12 +690,15 @@ pub(crate) fn provision_fleet_commands_into(
         capability_manifest::Rung::Embedded,
     )
     .with_destination(commands_dir.display().to_string());
-    let mut edited = 0usize;
+    // The user's own files, relative to `commands_dir`.
+    let mut kept: Vec<std::path::PathBuf> = Vec::new();
     // What this pass actually wrote, relative to `commands_dir`, so exactly
     // those paths (never a tracked one) are excluded from `git status` below.
     let mut written: Vec<std::path::PathBuf> = Vec::new();
+    let mut temp_files_hidden = false;
     for command in &resolved {
         let file_name = command.file_name();
+        let canonical = command_canonical(&command.name);
         let dst = commands_dir.join(&file_name);
         if let Some(reason) = tracked.skip_reason(&dst, Path::new(&file_name)) {
             info!(
@@ -616,72 +710,96 @@ pub(crate) fn provision_fleet_commands_into(
             out.skip(file_name, reason);
             continue;
         }
-        // The write below is still unconditional — this reads the OUTGOING file
-        // only to say what is being lost. The tracked-file guard above covers
-        // the case where the enclosing REPO owns the file; nothing covered the
-        // case where a PERSON edited an untracked provisioned copy, and that
-        // overwrite has been silent since this provisioner was written.
-        match classify_existing(&dst) {
-            Some(Existing::Edited(e)) => {
-                edited += 1;
-                warn!(
-                    "fleet_commands: replacing {} — it was written by runner build \
-                     {} from the {} body and EDITED afterwards (its provenance line \
-                     records blob {}, its body now hashes to {}). That edit is being \
-                     discarded. Edit {} instead, then re-vendor.",
-                    dst.display(),
-                    e.runner_build,
-                    e.source,
-                    e.recorded,
-                    e.actual,
-                    e.canonical,
-                );
+        // Git cannot bring an untracked file back, so a file here that this
+        // runner did not write, or that was edited after it did, stays. Read
+        // first, so that the write can tell whether this is still what was judged.
+        let before = std::fs::read(&dst).ok();
+        if let Some(reason) = users_own(&dst, &canonical, &command.body) {
+            info!(
+                "fleet_commands: keeping {} - {}",
+                dst.display(),
+                reason.describe()
+            );
+            kept.push(std::path::PathBuf::from(&file_name));
+            out.skip(file_name, reason);
+            continue;
+        }
+        // Atomic: text cut short by a crash would read as the user's edit and be
+        // kept from then on.
+        if !temp_files_hidden {
+            crate::provision_exclude::hide_temp_files("fleet_commands", commands_dir, &tracked);
+            temp_files_hidden = true;
+        }
+        let text = with_provenance(
+            &canonical,
+            &command.body,
+            command.source.as_str(),
+            command.canonical.as_ref().map(|c| c.short()),
+        );
+        // A failure is this file's alone, never `?`: the other commands and the
+        // exclude update below still follow.
+        let refreshed = crate::fleet_agents::refresh_atomically(
+            &dst,
+            text.as_bytes(),
+            None,
+            before.as_deref(),
+            || true,
+        );
+        match refreshed {
+            Ok(Refreshed::Written) => {
+                out.record_written();
+                written.push(std::path::PathBuf::from(&file_name));
             }
-            Some(Existing::Unstamped) => {
+            // Neither written nor kept: the exclude update reads whose it is now.
+            Ok(Refreshed::Changed) => {
                 info!(
-                    "fleet_commands: replacing {} — it carries no provenance line, so \
-                     a pre-provenance runner build or something other than this \
-                     provisioner wrote it",
+                    "fleet_commands: keeping {} - {CHANGED_DURING_PASS}",
                     dst.display()
                 );
+                out.skip(
+                    file_name,
+                    capability_manifest::SkipReason::OperatorAuthored(
+                        CHANGED_DURING_PASS.to_string(),
+                    ),
+                );
             }
-            // Pristine (a runner wrote it and nobody touched it) and absent are
-            // the ordinary paths, and say nothing.
-            Some(Existing::Pristine) | None => {}
+            Err(e) => {
+                warn!(
+                    "fleet_commands: could not write {} ({e}) - continuing with the rest",
+                    dst.display()
+                );
+                out.skip(
+                    file_name,
+                    capability_manifest::SkipReason::WriteFailed(e.to_string()),
+                );
+            }
         }
-        std::fs::write(
-            &dst,
-            with_provenance(
-                &command_canonical(&command.name),
-                &command.body,
-                command.source.as_str(),
-                command.canonical.as_ref().map(|c| c.short()),
-            ),
-        )?;
-        out.record_written();
-        written.push(std::path::PathBuf::from(&file_name));
     }
     // Keep what this pass wrote out of the checkout's `git status`, so a
     // session cwd that is a git checkout does not read dirty (see
-    // `crate::provision_exclude`). Best-effort: never fails the pass.
+    // `crate::provision_exclude`). Best-effort: never fails the pass. A kept file
+    // loses the line an earlier pass wrote for it: it is the user's now, and git
+    // must name it as not committed.
     crate::provision_exclude::exclude_written_paths(
         "fleet_commands",
         commands_dir,
         &written,
-        &[],
+        &kept,
         &tracked,
+        Some(OWNER),
     );
     // Built after the loop rather than at construction so it can carry the
-    // read-back count; a pass that clobbered nobody's edits reads as before.
+    // count of kept files; a pass that kept none reads as before.
     let mut detail = format!(
         "{} embedded default(s), {} canonical body(ies), {} account override(s)",
         registry.builtin_count(),
         registry.canonical_count(),
         registry.override_count()
     );
-    if edited > 0 {
+    if !kept.is_empty() {
         detail.push_str(&format!(
-            "; replaced {edited} hand-edited file(s) — see the warnings above"
+            "; kept {} file(s) that are the user's own",
+            kept.len()
         ));
     }
     out = out.with_detail(detail);
@@ -697,7 +815,7 @@ pub(crate) fn provision_fleet_commands_into(
 mod tests {
     use super::*;
     use crate::agent_commands::CommandSource;
-    use crate::provenance::{git_blob_id, PROVENANCE_KEY, RUNNER_BUILD};
+    use crate::provenance::{git_blob_id, provenance_consistent, PROVENANCE_KEY, RUNNER_BUILD};
 
     #[test]
     fn provisions_every_embedded_command_into_dir() {
@@ -1606,21 +1724,24 @@ mod tests {
 
         let (name, _) = FLEET_COMMANDS[0];
         let dst = commands_dir.join(format!("{name}.md"));
-        assert_eq!(classify_existing(&dst), Some(Existing::Pristine));
+        assert!(matches!(
+            classify_existing(&dst),
+            Some(Existing::Pristine { .. })
+        ));
 
         // And the second pass reports no clobbered edits.
         let out = provision_fleet_commands_into(&commands_dir, &registry).expect("second pass");
         assert_eq!(out.written, FLEET_COMMANDS.len());
         assert!(
-            !out.detail.unwrap_or_default().contains("hand-edited"),
-            "an untouched re-provision must not claim it replaced an edit"
+            !out.detail.unwrap_or_default().contains("kept"),
+            "an untouched re-provision must not claim it kept a file"
         );
     }
 
-    /// The case that was silent before: a provisioned file someone EDITED is
-    /// still overwritten, but the pass now names it — and the report counts it.
+    /// A provisioned file someone EDITED is theirs from then on: the next pass
+    /// keeps it, names it, and counts it.
     #[test]
-    fn a_hand_edited_destination_is_reported_before_it_is_replaced() {
+    fn a_hand_edited_destination_is_kept_and_reported() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let commands_dir = tmp.path().join(".claude").join("commands");
         let registry = AgentCommandRegistry::new();
@@ -1643,32 +1764,81 @@ mod tests {
                 assert_eq!(
                     e.canonical,
                     format!("qontinui-claude-config:.claude/commands/{name}.md"),
-                    "the warning must point at the canonical file, not the vendored copy"
+                    "the reason must point at the canonical file, not the vendored copy"
                 );
             }
             other => panic!("an edited file must classify as Edited, got {other:?}"),
         }
 
-        // The write itself is unchanged: the edit is still replaced, and the
-        // file is the freshly provisioned body again.
+        let edited = std::fs::read_to_string(&dst).expect("read the edit");
         let out = provision_fleet_commands_into(&commands_dir, &registry).expect("second pass");
-        assert_eq!(
-            out.written,
-            FLEET_COMMANDS.len(),
-            "the overwrite still happens"
-        );
+        assert_eq!(out.written, FLEET_COMMANDS.len() - 1);
+        assert_eq!(std::fs::read_to_string(&dst).expect("read again"), edited);
         assert!(
             out.detail
                 .as_deref()
                 .unwrap_or_default()
-                .contains("replaced 1 hand-edited file(s)"),
-            "the report must count the clobbered edit, got {:?}",
+                .contains("kept 1 file(s)"),
+            "the report must count the kept file, got {:?}",
             out.detail
         );
+    }
+
+    /// Somebody's own command with a name this runner also ships is kept.
+    #[test]
+    fn a_users_own_command_is_never_overwritten() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        std::fs::create_dir_all(&commands_dir).expect("mkdir");
+        let dst = commands_dir.join(format!("{}.md", FLEET_COMMANDS[0].0));
+        std::fs::write(&dst, "My own command.\n").expect("write mine");
+
+        let out = provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new())
+            .expect("provision");
+        assert_eq!(out.written, FLEET_COMMANDS.len() - 1);
         assert_eq!(
-            classify_existing(&dst),
-            Some(Existing::Pristine),
-            "after the replacing pass the file is pristine again"
+            std::fs::read_to_string(&dst).expect("read mine"),
+            "My own command.\n"
+        );
+    }
+
+    /// A command is replaced by a rename, so a crash leaves the old text or the
+    /// new one and never a part of it, which would read as the user's edit. A hard
+    /// link shows which it was: written in place, the other name would change too.
+    /// The temporary file a crash leaves is no `*.md`, and git does not list it.
+    #[test]
+    fn a_command_is_replaced_whole_and_a_leftover_temp_file_is_hidden() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        let dst = commands_dir.join("fix.md");
+        let old = with_provenance(
+            &command_canonical("fix"),
+            "An older text.\n",
+            "builtin",
+            None,
+        );
+        std::fs::write(&dst, &old).unwrap();
+        let other_name = tmp.path().join(".git").join("other-name");
+        std::fs::hard_link(&dst, &other_name).unwrap();
+        // Left by a pass that crashed before its rename.
+        let (_, leftover) = crate::fleet_agents::temp_file_beside(&dst)
+            .unwrap()
+            .keep()
+            .unwrap();
+
+        let out = provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new())
+            .expect("provision");
+
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        assert_ne!(std::fs::read_to_string(&dst).unwrap(), old);
+        assert_eq!(std::fs::read_to_string(&other_name).unwrap(), old);
+        assert!(leftover.exists());
+        assert_ne!(leftover.extension(), Some("md".as_ref()));
+        assert_eq!(
+            crate::provision_exclude::test_support::porcelain(tmp.path()),
+            ""
         );
     }
 
@@ -1688,9 +1858,275 @@ mod tests {
 
         let registry = AgentCommandRegistry::new();
         let out = provision_fleet_commands_into(&commands_dir, &registry).expect("provision");
-        assert!(
-            !out.detail.unwrap_or_default().contains("hand-edited"),
-            "an unstamped file is not an edit of a runner-written one"
+        assert_eq!(
+            out.written,
+            FLEET_COMMANDS.len(),
+            "an unmarked file that already reads as the shipped text may be written"
+        );
+        assert!(matches!(
+            classify_existing(&dst),
+            Some(Existing::Pristine { .. })
+        ));
+    }
+
+    /// One command that cannot be written costs the session that command, not the
+    /// ones after it, and the exclude update still runs: what was written is
+    /// hidden and a kept file shows.
+    #[test]
+    fn a_failed_write_is_recorded_and_the_pass_goes_on() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        let registry = AgentCommandRegistry::new();
+        provision_fleet_commands_into(&commands_dir, &registry).expect("first pass");
+        std::fs::write(commands_dir.join("fix.md"), "My own fix.\n").expect("write mine");
+        // The first command this pass comes to, so every other one is after it.
+        let first = registry.all()[0].file_name();
+        assert_ne!(first, "fix.md");
+        std::fs::remove_file(commands_dir.join(&first)).unwrap();
+        std::fs::remove_file(commands_dir.join("policy.md")).unwrap();
+
+        let failing: &'static str = Box::leak(first.clone().into_boxed_str());
+        let out = crate::fleet_agents::test_support::failing_writes(failing, || {
+            provision_fleet_commands_into(&commands_dir, &registry).expect("the pass goes on")
+        });
+
+        let skip = out.skipped.iter().find(|s| s.unit == first).expect("a row");
+        assert!(matches!(
+            &skip.reason,
+            capability_manifest::SkipReason::WriteFailed(why) if why.contains("injected")
+        ));
+        assert!(!commands_dir.join(&first).exists());
+        assert!(commands_dir.join("policy.md").exists());
+        assert_eq!(out.written, FLEET_COMMANDS.len() - 2);
+        assert_eq!(git_status(tmp.path()), "?? .claude/commands/fix.md\n");
+    }
+
+    /// One of the runner's own files under another command's name is the user's
+    /// choice, although its mark is intact.
+    #[test]
+    fn a_shipped_command_copied_over_another_name_is_kept() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        let registry = AgentCommandRegistry::new();
+        provision_fleet_commands_into(&commands_dir, &registry).expect("first pass");
+        let fix = std::fs::read(commands_dir.join("fix.md")).unwrap();
+        std::fs::write(commands_dir.join("audit.md"), &fix).unwrap();
+
+        let out = provision_fleet_commands_into(&commands_dir, &registry).expect("second pass");
+
+        assert_eq!(std::fs::read(commands_dir.join("audit.md")).unwrap(), fix);
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        assert_eq!(out.skipped[0].unit, "audit.md");
+        assert!(matches!(
+            &out.skipped[0].reason,
+            capability_manifest::SkipReason::OperatorAuthored(why) if why.contains("commands/fix.md")
+        ));
+    }
+
+    /// A command whose LF became CRLF is still the runner's and follows the next
+    /// version.
+    #[test]
+    fn a_command_with_other_line_ends_is_refreshed() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        std::fs::create_dir_all(&commands_dir).unwrap();
+        let old = with_provenance(
+            &command_canonical("fix"),
+            "An older text.\n",
+            "builtin",
+            None,
+        );
+        let dst = commands_dir.join("fix.md");
+        std::fs::write(&dst, old.replace('\n', "\r\n")).unwrap();
+
+        let out = provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new())
+            .expect("provision");
+
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        assert!(!std::fs::read_to_string(&dst).unwrap().contains("older"));
+    }
+
+    /// What the user saves while the pass is running stays, over an old file and
+    /// where there was none, and git shows it.
+    #[test]
+    fn a_command_saved_during_the_pass_is_kept() {
+        for there_before in [true, false] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            crate::provision_guard::test_support::git_init(tmp.path());
+            let commands_dir = tmp.path().join(".claude").join("commands");
+            std::fs::create_dir_all(&commands_dir).unwrap();
+            let dst = commands_dir.join("fix.md");
+            if there_before {
+                let canonical = command_canonical("fix");
+                let old = with_provenance(&canonical, "An older text.\n", "builtin", None);
+                std::fs::write(&dst, old).unwrap();
+            }
+            let out = crate::fleet_agents::test_support::before_each_rename(
+                |dst| {
+                    if dst.ends_with("fix.md") {
+                        std::fs::write(dst, "My own fix.\n")?;
+                    }
+                    Ok(())
+                },
+                || provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new()),
+            )
+            .expect("provision");
+
+            assert_eq!(std::fs::read_to_string(&dst).unwrap(), "My own fix.\n");
+            assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+            assert!(matches!(
+                &out.skipped[0].reason,
+                capability_manifest::SkipReason::OperatorAuthored(why) if why == CHANGED_DURING_PASS
+            ));
+            assert_eq!(git_status(tmp.path()), "?? .claude/commands/fix.md\n");
+        }
+    }
+
+    /// A command that is no longer bundled gets no pass of its own, so the exclude
+    /// update looks at its mark: untouched it stays hidden, edited or replaced it
+    /// shows. The block is one an older version left, without an end, so a line in
+    /// it may be a person's: that one stays, for their own command and its name.
+    #[test]
+    fn an_edited_command_that_is_no_longer_bundled_shows_in_git_status() {
+        let canonical = command_canonical("scout");
+        let old = with_provenance(&canonical, "Once shipped.\n", "builtin", None);
+        for (now, status) in [
+            (old.clone(), ""),
+            (format!("{old}mine\n"), "?? .claude/commands/scout.md\n"),
+            ("No mark.\n".to_string(), "?? .claude/commands/scout.md\n"),
+        ] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            crate::provision_guard::test_support::git_init(tmp.path());
+            let commands_dir = tmp.path().join(".claude").join("commands");
+            std::fs::create_dir_all(&commands_dir).unwrap();
+            std::fs::write(commands_dir.join("scout.md"), &now).unwrap();
+            std::fs::write(commands_dir.join("private.md"), "A person's.\n").unwrap();
+            let info = tmp.path().join(".git").join("info");
+            std::fs::create_dir_all(&info).unwrap();
+            let block = format!(
+                "{}\n/.claude/commands/scout.md\n/.claude/commands/private.md\n",
+                crate::provision_exclude::PROVISIONED_EXCLUDE_MARKER
+            );
+            std::fs::write(info.join("exclude"), block).unwrap();
+
+            for _ in 0..2 {
+                provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new())
+                    .expect("a pass");
+                assert_eq!(git_status(tmp.path()), status, "{now}");
+            }
+        }
+    }
+
+    /// A retired name is none that is still bundled.
+    #[test]
+    fn no_retired_command_is_bundled() {
+        for (name, _) in FLEET_COMMANDS {
+            assert!(!RETIRED_COMMANDS.contains(name), "{name}");
+        }
+    }
+
+    /// The same bytes as the copy this pass wrote are the runner's without a look
+    /// at the mark: that is what makes the look at other worktrees cheap.
+    #[test]
+    fn a_command_equal_to_the_one_just_written_is_ours() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let [here, there] = ["here", "there"].map(|d| tmp.path().join(d));
+        for dir in [&here, &there] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("x.md"), "no mark\n").unwrap();
+        }
+        let x = Path::new("x.md");
+        assert!(!is_ours(&there, x, None));
+        assert!(is_ours(&there, x, Some(&here)));
+        std::fs::write(there.join("x.md"), "no marK\n").unwrap();
+        assert!(!is_ours(&there, x, Some(&here)));
+    }
+
+    /// Linked worktrees share one exclude file. A command the user changed in one
+    /// of them stays visible there whichever worktree a session starts in next,
+    /// and once it is gone the line comes back.
+    #[test]
+    fn a_command_kept_in_another_worktree_stays_visible_there() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let (main, linked) = crate::provision_exclude::test_support::linked_worktree(tmp.path());
+        let registry = AgentCommandRegistry::new();
+        let pass = |worktree: &Path| {
+            let commands_dir = worktree.join(".claude").join("commands");
+            provision_fleet_commands_into(&commands_dir, &registry).expect("a pass");
+        };
+        pass(&main);
+        pass(&linked);
+        assert_eq!(git_status(&main) + &git_status(&linked), "");
+
+        let mine = main.join(".claude").join("commands").join("fix.md");
+        std::fs::write(&mine, "My own fix.\n").unwrap();
+        // The linked worktree's pass alone takes the line away, and main's pass
+        // and another one there leave it so.
+        for worktree in [&linked, &main, &linked] {
+            pass(worktree);
+            assert_eq!(git_status(&main), "?? .claude/commands/fix.md\n");
+        }
+        std::fs::remove_file(&mine).unwrap();
+        pass(&main);
+        assert_eq!(git_status(&main) + &git_status(&linked), "");
+    }
+
+    /// What `git status` says about untracked files, one line each.
+    fn git_status(dir: &Path) -> String {
+        let o = crate::process_helpers::no_window("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .expect("git status");
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// The runner told git to ignore each file it wrote. Once the user changes
+    /// one it is theirs, and git must name it as not committed.
+    #[test]
+    fn a_kept_command_shows_in_git_status() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        let registry = AgentCommandRegistry::new();
+        provision_fleet_commands_into(&commands_dir, &registry).expect("first pass");
+        assert_eq!(git_status(tmp.path()), "");
+
+        std::fs::write(commands_dir.join("fix.md"), "My own fix.\n").expect("write mine");
+        assert_eq!(git_status(tmp.path()), "", "the first pass's line hides it");
+        provision_fleet_commands_into(&commands_dir, &registry).expect("second pass");
+        assert_eq!(git_status(tmp.path()), "?? .claude/commands/fix.md\n");
+    }
+
+    /// Anything at the destination that is not a readable regular file is kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_directory_and_unreadable_text_are_kept() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let commands_dir = tmp.path().join(".claude").join("commands");
+        std::fs::create_dir_all(commands_dir.join("fix.md")).expect("a directory");
+        let target = tmp.path().join("mine.md");
+        std::fs::write(&target, "Mine, behind a link.\n").expect("write the target");
+        std::os::unix::fs::symlink(&target, commands_dir.join("audit.md")).expect("link");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), commands_dir.join("name.md"))
+            .expect("dangling link");
+        std::fs::write(commands_dir.join("clean.md"), b"\xff\xfe").expect("not UTF-8");
+
+        let out = provision_fleet_commands_into(&commands_dir, &AgentCommandRegistry::new())
+            .expect("provision");
+        let mut kept: Vec<&str> = out.skipped.iter().map(|s| s.unit.as_str()).collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["audit.md", "clean.md", "fix.md", "name.md"]);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "Mine, behind a link.\n"
+        );
+        assert!(!tmp.path().join("gone").exists());
+        assert_eq!(
+            std::fs::read(commands_dir.join("clean.md")).unwrap(),
+            b"\xff\xfe"
         );
     }
 

@@ -736,18 +736,19 @@ pub(crate) fn write_atomically(
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> std::io::Result<()> {
+    let tmp = filled_temp_file(dst, bytes, permissions)?;
+    persist_with_retry(tmp, dst, || true).map(drop)
+}
+
+/// The temporary file of an atomic write to `dst`, holding `bytes`, on disk, with
+/// the mode [`write_atomically`] describes.
+fn filled_temp_file(
+    dst: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<tempfile::NamedTempFile> {
     use std::io::Write;
-    let dir = dst.parent().unwrap_or_else(|| Path::new("."));
-    let prefix = format!(
-        ".{}.",
-        dst.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    );
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&prefix)
-        .suffix(".tmp")
-        .tempfile_in(dir)?;
+    let mut tmp = temp_file_beside(dst)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     match permissions {
@@ -767,7 +768,92 @@ pub(crate) fn write_atomically(
             }
         }
     }
-    persist_with_retry(tmp, dst)
+    Ok(tmp)
+}
+
+/// The temporary file [`write_atomically`] fills before the rename:
+/// `.<name>.<random>.tmp` beside `dst`. The name does not end in `.md` and is not
+/// `SKILL.md`, and [`crate::provision_exclude::hide_temp_files`] hides it from
+/// `git status`, for the one a crash leaves behind.
+pub(crate) fn temp_file_beside(dst: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    tempfile::Builder::new()
+        .prefix(&format!(".{name}."))
+        .rand_bytes(TEMP_RANDOM_LEN)
+        .suffix(".tmp")
+        .tempfile_in(dst.parent().unwrap_or_else(|| Path::new(".")))
+}
+
+/// How many random characters [`temp_file_beside`] puts in a name.
+pub(crate) const TEMP_RANDOM_LEN: usize = 6;
+
+/// What [`refresh_atomically`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refreshed {
+    /// The destination holds the bytes, written now or there before.
+    Written,
+    /// The destination no longer was what the caller had judged, so it was left
+    /// alone.
+    Changed,
+}
+
+/// Why a file [`refresh_atomically`] found [`Refreshed::Changed`] was not written.
+pub(crate) const CHANGED_DURING_PASS: &str =
+    "it was changed while this pass was writing, so it was left as it is";
+
+/// Write `bytes` to `dst` as [`write_atomically`] does, where `before` is what the
+/// caller read there when it judged that the file may be replaced (`None`: there
+/// was no file). Writing many files takes a while, so that is checked again just
+/// before the rename, and a file that appeared meanwhile is not replaced. Nor is
+/// anything written when `may_write`, asked at that moment too, says no.
+///
+/// Nothing is written when `dst` holds `bytes` already: a pass runs at every
+/// session start, and syncing some hundred unchanged files to disk would slow
+/// each one. The mode is set in either case.
+pub(crate) fn refresh_atomically(
+    dst: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+    before: Option<&[u8]>,
+    may_write: impl Fn() -> bool,
+) -> std::io::Result<Refreshed> {
+    if reads_as(dst, Some(bytes)) {
+        if let Some(perms) = permissions {
+            std::fs::set_permissions(dst, perms)?;
+        }
+        return Ok(Refreshed::Written);
+    }
+    let tmp = filled_temp_file(dst, bytes, permissions)?;
+    #[cfg(test)]
+    test_support::run_before_rename(dst)?;
+    let renamed = match before {
+        Some(_) => persist_with_retry(tmp, dst, || may_write() && reads_as(dst, before))?,
+        None if !may_write() => false,
+        None => match tmp.persist_noclobber(dst) {
+            Ok(_) => true,
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            // A file system may support no rename that refuses to replace.
+            Err(e) => persist_with_retry(e.file, dst, || reads_as(dst, None))?,
+        },
+    };
+    // Another pass may have put the same bytes there first.
+    if renamed || reads_as(dst, Some(bytes)) {
+        Ok(Refreshed::Written)
+    } else {
+        Ok(Refreshed::Changed)
+    }
+}
+
+/// True when `dst` is a regular file holding `bytes`, or, for `None`, when nothing
+/// is there.
+pub(crate) fn reads_as(dst: &Path, bytes: Option<&[u8]>) -> bool {
+    match (std::fs::symlink_metadata(dst), bytes) {
+        (Ok(meta), Some(bytes)) => {
+            meta.is_file() && std::fs::read(dst).is_ok_and(|now| now == bytes)
+        }
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 /// How many times a rename blocked by a transient Windows sharing violation is
@@ -786,11 +872,19 @@ fn is_transient_sharing_error(e: &std::io::Error) -> bool {
 /// `tmp.persist(dst)`, retried a bounded number of times while the failure is a
 /// Windows sharing violation. Any other error, or the last violation, is
 /// returned and the temporary file is dropped (deleted) with the error.
-fn persist_with_retry(mut tmp: tempfile::NamedTempFile, dst: &Path) -> std::io::Result<()> {
+/// `may_replace` is asked before each try; `Ok(false)` when it says no.
+fn persist_with_retry(
+    mut tmp: tempfile::NamedTempFile,
+    dst: &Path,
+    may_replace: impl Fn() -> bool,
+) -> std::io::Result<bool> {
     let mut attempt = 0;
     loop {
+        if !may_replace() {
+            return Ok(false);
+        }
         match tmp.persist(dst) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(e) if attempt < PERSIST_RETRIES && is_transient_sharing_error(&e.error) => {
                 attempt += 1;
                 tmp = e.file;
@@ -830,8 +924,87 @@ pub(crate) fn fold_crlf(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    //! A hook at the moment before [`super::refresh_atomically`] renames: a test
+    //! makes the write fail there, or changes the file as a user would.
+
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+
+    thread_local! {
+        static BEFORE_RENAME: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `pass`; on this thread, `hook` gets each destination just before its
+    /// rename, and its error is the write's.
+    pub(crate) fn before_each_rename<T>(
+        hook: impl FnMut(&Path) -> std::io::Result<()> + 'static,
+        pass: impl FnOnce() -> T,
+    ) -> T {
+        BEFORE_RENAME.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let out = pass();
+        BEFORE_RENAME.with(|slot| *slot.borrow_mut() = None);
+        out
+    }
+
+    /// Run `pass` with every write to a path ending in `suffix` failing.
+    pub(crate) fn failing_writes<T>(suffix: &'static str, pass: impl FnOnce() -> T) -> T {
+        before_each_rename(
+            move |dst| {
+                if dst.ends_with(suffix) {
+                    Err(std::io::Error::other("injected write failure"))
+                } else {
+                    Ok(())
+                }
+            },
+            pass,
+        )
+    }
+
+    pub(super) fn run_before_rename(dst: &Path) -> std::io::Result<()> {
+        // Taken out while it runs, so a hook may itself start a pass.
+        let Some(mut hook) = BEFORE_RENAME.with(|slot| slot.borrow_mut().take()) else {
+            return Ok(());
+        };
+        let result = hook(dst);
+        BEFORE_RENAME.with(|slot| *slot.borrow_mut() = Some(hook));
+        result
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file is replaced only while it still is what the caller judged: an edit,
+    /// and a file that appeared, both win. The bytes this write was for are fine
+    /// whoever put them there.
+    #[test]
+    fn a_refresh_leaves_what_changed_since_it_was_judged() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        for (before, meanwhile, want, left) in [
+            (Some("old"), "old", Refreshed::Written, "new"),
+            (Some("old"), "mine", Refreshed::Changed, "mine"),
+            (None, "mine", Refreshed::Changed, "mine"),
+            (None, "new", Refreshed::Written, "new"),
+        ] {
+            let dst = tmp.path().join("x.md");
+            let _ = std::fs::remove_file(&dst);
+            if let Some(old) = before {
+                std::fs::write(&dst, old).unwrap();
+            }
+            let got = test_support::before_each_rename(
+                move |dst| std::fs::write(dst, meanwhile),
+                || refresh_atomically(&dst, b"new", None, before.map(str::as_bytes), || true),
+            );
+            assert_eq!(got.unwrap(), want, "{before:?} {meanwhile}");
+            assert_eq!(std::fs::read_to_string(&dst).unwrap(), left);
+            let names = std::fs::read_dir(tmp.path()).unwrap().count();
+            assert_eq!(names, 1, "no temporary file is left");
+        }
+    }
 
     #[test]
     fn provisions_every_embedded_agent_def() {

@@ -172,6 +172,7 @@ mod fleet_agents;
 // 2026-11-05-one-free-resource-model-places-sessions-builds-and-ci, Phase 6).
 mod fleet_capacity;
 mod fleet_commands;
+mod fleet_skill_helpers;
 mod fleet_skills;
 mod flow_control;
 mod follow_up;

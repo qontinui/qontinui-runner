@@ -209,10 +209,15 @@ is_bot_owned() {
   return 1
 }
 
-# is_bot_only_scope PATH -> 0 when PATH may ride in a bot-paths-only PR (arm b).
+# is_bot_only_scope PATH -> 0 when PATH may ride in a bot-paths-only PR (arm b):
+# besides the bot-owned paths, Cargo.lock and the list of every text a skill's
+# helper files were ever bundled with. A carry of a helper extends that list in the
+# same commit, or the runner test every_bundled_helper_is_in_the_shipped_list reds.
+# The list is not bot-owned: it holds data alone, and a PR that changes how the
+# runner reads it may edit it too.
 is_bot_only_scope() {
   is_bot_owned "$1" && return 0
-  [ "$1" = "Cargo.lock" ]
+  [ "$1" = "Cargo.lock" ] || [ "$1" = "src-tauri/src/fleet_skill_helpers.txt" ]
 }
 
 # shipped_pair REMOVED_LINE ADDED_LINE REMOVED_NO ADDED_NO -> one SHIPPED_AGENTS

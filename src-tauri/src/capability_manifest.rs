@@ -730,7 +730,7 @@ pub const CAPABILITY_SPECS: &[CapabilitySpec] = &[
                       is the separate `agent_skills_registry` row, exactly as \
                       `fleet_commands` and `agent_commands_registry` are split.",
         expected_rungs: &[Rung::Embedded, Rung::Unresolved],
-        anchor: "fleet_skills::provision_fleet_skills_into over agent_skills::resolve_registry",
+        anchor: "fleet_skills::provision_fleet_skills_with over agent_skills::resolve_registry",
     },
     CapabilitySpec {
         id: "fleet_agents",

@@ -526,6 +526,38 @@ impl Mirror {
         Ok(entries)
     }
 
+    /// The blob of every file the skill `name` held at the commit `sha`, by path
+    /// inside the skill. `Err` when this mirror does not hold that commit (it is
+    /// fetched shallow, so an older one is often gone) or could not be asked.
+    pub(crate) fn skill_blobs(
+        &self,
+        sha: &str,
+        name: &str,
+    ) -> Result<BTreeMap<String, String>, String> {
+        // `sha` comes out of a file on disk: only a commit id may reach git.
+        if sha.len() < 12 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{sha:?} is not a commit id"));
+        }
+        if !self.git_dir.join("HEAD").is_file() {
+            return Err("there is no mirror yet".to_string());
+        }
+        let mut cmd = self.in_mirror();
+        cmd.args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{sha}^{{commit}}"));
+        let full = run(cmd, self.local_timeout, "git rev-parse")?;
+        let snapshot = CanonicalSnapshot {
+            sha: String::from_utf8_lossy(&full).trim().to_string(),
+            fetched_at: String::new(),
+        };
+        let prefix = format!("{SKILLS_DIR}/{name}/");
+        let entries = self.list_tree(&snapshot, &[&prefix])?;
+        Ok(entries
+            .into_iter()
+            .filter(|e| servable_mode(e.mode))
+            .filter_map(|e| Some((e.path.strip_prefix(&prefix)?.to_string(), e.oid)))
+            .collect())
+    }
+
     /// The contents of every blob in `wanted` (object id → size), read through
     /// `git cat-file --batch` in batches of at most [`BATCH_BYTES`]. Every
     /// requested object must come back whole: a missing object, a malformed
@@ -981,6 +1013,11 @@ pub(crate) fn latest() -> Option<Arc<CanonicalCorpus>> {
 pub(crate) fn mirror_dir() -> Option<PathBuf> {
     let base = qontinui_runner_lib::instance_env::runner_config_base()?;
     Some(crate::instance::scope_path(&base).join(MIRROR_DIR))
+}
+
+/// The production mirror, for reading what it already holds: it names no URL.
+pub(crate) fn local_mirror() -> Option<Mirror> {
+    Some(Mirror::new(mirror_dir()?, String::new()))
 }
 
 /// The production mirror, fetching the URL [`resolve_url`] names.

@@ -41,7 +41,7 @@
 //! `include_dir` embeds CONTENTS, not permissions, and git only records one
 //! mode bit. A helper script written out with the default mode is not
 //! executable on Unix, so a skill that shells out to it fails at the point of
-//! use rather than at provisioning. [`provision_fleet_skills_into`] therefore
+//! use rather than at provisioning. [`provision_fleet_skills_with`] therefore
 //! sets mode `0o755` on every `.sh` it writes **from the embedded tree** (Unix
 //! only — Windows has no executable bit and `bash script.sh` works regardless).
 //!
@@ -61,7 +61,18 @@
 //! `canonical=qontinui-claude-config:.claude/skills/<name>/SKILL.md` and the
 //! rung that supplied it. Only `SKILL.md` is stamped: a helper script has no
 //! frontmatter, and a key line in a `.sh` is a syntax error. See
-//! `write_provisioned_file`.
+//! `write_provisioned_file`. Instead the skill's `SKILL.md` records the blob of
+//! every helper written beside it (`helpers=`).
+//!
+//! It is written before the helpers, and while they change it also names the texts
+//! they had (`replaced=`). So after a failed write, a pass that was cut short or
+//! two passes at once, every text on disk is still known as the runner's.
+//!
+//! ## A skill of the user's own is kept whole
+//!
+//! An unmarked or edited `SKILL.md`, or a helper the runner is not known to have
+//! written (`fleet_skill_helpers.rs`), makes the skill the user's: none of its
+//! files is written, and git names it as not committed.
 //!
 //! ## The canonical rung sits between the account layer and this tree
 //!
@@ -106,6 +117,8 @@ use tracing::{info, warn};
 
 use crate::agent_skills::{AgentSkillRegistry, ResolvedSkill};
 use crate::capability_manifest::{self, CapabilityObservation, ProvisionReport};
+use crate::fleet_agents::{Refreshed, CHANGED_DURING_PASS};
+use crate::fleet_skill_helpers as helpers;
 
 /// The embedded skill tree. Each immediate subdirectory is one skill, named by
 /// the directory (`coord-revive/` -> the `coord-revive` skill) and required to
@@ -113,11 +126,11 @@ use crate::capability_manifest::{self, CapabilityObservation, ProvisionReport};
 pub(crate) static FLEET_SKILLS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/src/fleet_skills");
 
 /// The filename `claude` requires in each skill directory.
-const SKILL_MANIFEST: &str = "SKILL.md";
+pub(crate) const SKILL_MANIFEST: &str = "SKILL.md";
 
 /// The mode a file from the ACCOUNT layer is given on Unix: owner-writable,
 /// world readable, and **no executable bit anywhere**. See the module docs.
-// Windows has no executable bit, so `apply_mode` is a no-op there and this
+// Windows has no executable bit, so `permissions` gives none there and this
 // constant is read only by the cross-platform test that pins its value.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const PROVISIONED_FILE_MODE: u32 = 0o644;
@@ -209,11 +222,11 @@ fn collect_text_files(
 /// malformed unit, or a broken cache each degrade one step and warn, never
 /// propagate.
 ///
-/// Idempotent, and existing files are overwritten — EXCEPT where the
-/// destination is already tracked by the enclosing git repository, or the
-/// tracked-file probe could not answer inside one (then a skill whose
-/// `SKILL.md` exists is kept whole); both are skipped (see
-/// [`provision_fleet_skills_into`] and [`crate::provision_guard`]). **A tracked file outranks a served override**:
+/// Idempotent: a skill this runner wrote is refreshed. A skill of the user's own,
+/// or one they edited, is kept whole, and so is a destination that is tracked by
+/// the enclosing git repository, or where the tracked-file probe could not answer
+/// inside one (then a skill whose `SKILL.md` exists is kept whole); see
+/// [`provision_fleet_skills_with`] and [`crate::provision_guard`]. **A tracked file outranks a served override**:
 /// the account layer decides what this binary would write, not whether it may
 /// replace a repository's committed content.
 pub(crate) fn provision_fleet_skills_for_session(workdir: &str) {
@@ -235,10 +248,11 @@ pub(crate) fn provision_fleet_skills_for_session(workdir: &str) {
     );
 
     let canonical = crate::canonical_corpus::latest();
-    match provision_fleet_skills_into(
+    match provision_fleet_skills_with(
         &skills_dir,
         &registry,
         canonical.as_deref().map(|c| &c.skills),
+        crate::canonical_corpus::local_mirror().as_ref(),
     ) {
         Ok(report) => crate::capability_manifest::record_provision(workdir, report),
         Err(e) => {
@@ -396,10 +410,11 @@ impl<'a> SkillSource<'a> {
 /// Split out so a unit test can drive it against a tempdir, mirroring
 /// `fleet_commands::provision_fleet_commands_into`.
 ///
-/// Idempotent (a second pass overwrites rather than errors), with ONE
-/// exception: a destination that already exists AND is tracked in the enclosing
-/// git repository is skipped, logged at `info!`, and counted in
-/// [`ProvisionReport::skipped`] WITH its reason. Where the spawn cwd is a
+/// Idempotent (a second pass refreshes what the first wrote), with TWO
+/// exceptions, each logged at `info!` and counted in
+/// [`ProvisionReport::skipped`] WITH its reason. A skill that is the user's own,
+/// or that they edited, is kept whole. And a destination that already exists AND
+/// is tracked in the enclosing git repository is skipped: where the spawn cwd is a
 /// checkout that tracks the destination path, an unconditional write silently
 /// replaces the repo's own content and dirties its tree — and that outranks the
 /// account layer: a served override never buys the right to overwrite committed
@@ -445,11 +460,14 @@ impl<'a> SkillSource<'a> {
 /// once per file, so this costs one process spawn rather than one per file.
 /// `canonical` is the canonical rung's last loaded snapshot of the bundled
 /// skills (`None` before the first refresh, or in a test); each skill's files
-/// come from the [`SkillSource`] its name resolves to.
-pub(crate) fn provision_fleet_skills_into(
+/// come from the [`SkillSource`] its name resolves to. `mirror` is where the
+/// commit an older build's mark names is looked up (see
+/// [`helpers::runners_helpers`]).
+fn provision_fleet_skills_with(
     skills_dir: &Path,
     registry: &AgentSkillRegistry,
     canonical: Option<&crate::canonical_corpus::CanonicalSkills>,
+    mirror: Option<&crate::canonical_corpus::Mirror>,
 ) -> std::io::Result<ProvisionReport> {
     use qontinui_types::agent_text_units::{
         validate_agent_text_unit_file_path, validate_agent_text_unit_name,
@@ -514,6 +532,10 @@ pub(crate) fn provision_fleet_skills_into(
     // those skill directories (never a tracked path) are excluded from
     // `git status` after the loop.
     let mut written: Vec<std::path::PathBuf> = Vec::new();
+    // The skills that are the user's own: their directory and each file in them
+    // this pass would have written, relative to `skills_dir`.
+    let mut kept: Vec<std::path::PathBuf> = Vec::new();
+    let mut temp_files_hidden = false;
     for (skill, source) in resolved.iter().zip(&sources) {
         let files = source.files();
         // A whole-skill refusal is recorded as `<name>/*`, not as the bare
@@ -590,6 +612,26 @@ pub(crate) fn provision_fleet_skills_into(
             continue;
         }
 
+        // The user's own skill of this name, or one they edited, stays WHOLE, for
+        // the same reason as above. Its SKILL.md says whose it is, and a helper
+        // says so for itself.
+        let on_disk = match runners_copy(skills_dir, skill.dir_name(), files, &tracked, mirror) {
+            Ok(on_disk) => on_disk,
+            Err(reason) => {
+                info!(
+                    "fleet_skills: keeping skill {:?} - {}",
+                    skill.name,
+                    reason.describe()
+                );
+                let dir = Path::new(skill.dir_name());
+                kept.push(dir.to_path_buf());
+                kept.extend(files.keys().map(|rel| dir.join(rel)));
+                out.skip(format!("{}/*", skill.name), reason);
+                continue;
+            }
+        };
+
+        let mut to_write: Vec<(&String, &String, std::path::PathBuf)> = Vec::new();
         for (rel_path, text) in files {
             // `include_dir` and the `files` map share one key space, relative to
             // the skills dir — which is exactly what `TrackedPaths` reports.
@@ -615,35 +657,132 @@ pub(crate) fn provision_fleet_skills_into(
                 out.skip(relative.display().to_string(), reason);
                 continue;
             }
+            to_write.push((rel_path, text, relative));
+        }
+        if to_write.is_empty() {
+            continue;
+        }
+        if !temp_files_hidden {
+            crate::provision_exclude::hide_temp_files("fleet_skills", skills_dir, &tracked);
+            temp_files_hidden = true;
+        }
+
+        // SKILL.md goes first, so that its mark knows each text that can be on
+        // disk from here on, whatever becomes of the writes that follow.
+        to_write.sort_by_key(|(rel_path, ..)| *rel_path != SKILL_MANIFEST);
+        let (blobs, replaced) = helper_blobs(
+            &on_disk,
+            to_write
+                .iter()
+                .filter(|(rel_path, ..)| *rel_path != SKILL_MANIFEST)
+                .map(|(rel_path, text, _)| (*rel_path, *text)),
+        );
+        let mut manifest: Option<WrittenManifest<'_>> = None;
+        let mut every_helper_written = true;
+        for (rel_path, text, relative) in &to_write {
+            let is_manifest = *rel_path == SKILL_MANIFEST;
+            let stamped =
+                is_manifest.then(|| stamped_manifest(&skill.name, text, source, &blobs, &replaced));
+            let before = if is_manifest {
+                on_disk.manifest.as_deref()
+            } else {
+                on_disk.helpers.get(*rel_path).map(Vec::as_slice)
+            };
+            let refreshed = write_provisioned_file(
+                &skills_dir.join(relative),
+                stamped.as_deref().unwrap_or(text),
+                source.mode(rel_path),
+                before,
+                // Another pass that replaced the mark may not know this text.
+                || manifest.as_ref().is_none_or(WrittenManifest::is_there),
+            );
             // Per-FILE IO failures are skips, never `?`. Propagating here would
             // abandon every skill not yet reached — and `all()` puts the
             // embedded floor first, so one unwritable file would cost a session
             // most of its corpus. The failure is recorded against the file that
             // caused it rather than against the destination directory.
-            if let Err(e) = write_provisioned_file(&dst, &skill.name, rel_path, text, source) {
-                warn!(
-                    "fleet_skills: could not write {} ({e}) — continuing with the rest",
-                    dst.display()
-                );
-                out.skip(
-                    relative.display().to_string(),
-                    capability_manifest::SkipReason::WriteFailed(e.to_string()),
-                );
-                continue;
+            let reason = match refreshed {
+                Ok(Refreshed::Written) => {
+                    out.record_written();
+                    written.push(relative.clone());
+                    if let Some(stamped) = stamped {
+                        manifest = Some(WrittenManifest {
+                            path: skills_dir.join(relative),
+                            text,
+                            stamped,
+                        });
+                    }
+                    continue;
+                }
+                Ok(Refreshed::Changed) => capability_manifest::SkipReason::OperatorAuthored(
+                    CHANGED_DURING_PASS.to_string(),
+                ),
+                Err(e) => capability_manifest::SkipReason::WriteFailed(e.to_string()),
+            };
+            warn!(
+                "fleet_skills: did not write {} ({}) — continuing with the rest",
+                relative.display(),
+                reason.describe()
+            );
+            every_helper_written = false;
+            // Without the new mark the helpers stay as they are too: the old skill
+            // is whole, and nothing would say where a new helper came from.
+            if is_manifest {
+                let unit = if to_write.len() > 1 {
+                    format!("{}/*", skill.name)
+                } else {
+                    relative.display().to_string()
+                };
+                out.skip(unit, reason);
+                break;
             }
-            out.record_written();
-            written.push(relative);
+            out.skip(relative.display().to_string(), reason);
+            // Another pass took the skill over, or the user did.
+            if manifest.as_ref().is_some_and(|m| !m.is_there()) {
+                break;
+            }
+        }
+
+        // All written: no old text is left for the mark to name.
+        if let Some(m) = manifest.filter(|_| every_helper_written && !replaced.is_empty()) {
+            let done = write_provisioned_file(
+                &m.path,
+                &stamped_manifest(&skill.name, m.text, source, &blobs, &[]),
+                source.mode(SKILL_MANIFEST),
+                Some(m.stamped.as_bytes()),
+                || true,
+            );
+            if let Err(e) = done {
+                // Harmless: the mark knows more than it needs to, and the next pass
+                // writes it again.
+                warn!(
+                    "fleet_skills: could not shorten the mark in {} ({e})",
+                    m.path.display()
+                );
+            }
+        }
+
+        // One line hides the whole folder, so it must hold nothing of the user's: no
+        // edit saved while this pass was writing, and no file they added. A folder
+        // git tracks a part of gets a line per file instead.
+        let dir = Path::new(skill.dir_name());
+        if !tracked.tracks_any_under(dir) && !helpers::is_ours(skills_dir, dir, None) {
+            written.retain(|path| !path.starts_with(dir));
+            kept.push(dir.to_path_buf());
         }
     }
 
     // Keep what this pass wrote out of the checkout's `git status` (see
-    // `crate::provision_exclude`). Best-effort: never fails the pass.
+    // `crate::provision_exclude`). Best-effort: never fails the pass. A kept skill
+    // loses the line an earlier pass wrote for it: it is the user's now, and git
+    // must name it as not committed.
     crate::provision_exclude::exclude_written_paths(
         "fleet_skills",
         skills_dir,
         &written,
-        &[],
+        &kept,
         &tracked,
+        Some(helpers::OWNER),
     );
 
     if out.written == 0 {
@@ -654,59 +793,167 @@ pub(crate) fn provision_fleet_skills_into(
     Ok(out)
 }
 
-/// Create `path`'s parent, write `text`, and set the mode `source` gives it.
+/// The `SKILL.md` a pass wrote for a skill, whose mark vouches for the helpers the
+/// pass writes after it.
+struct WrittenManifest<'a> {
+    path: std::path::PathBuf,
+    /// The skill's own text, without the mark.
+    text: &'a str,
+    /// What was written: the text with its mark.
+    stamped: String,
+}
+
+impl WrittenManifest<'_> {
+    /// True while the file is still what the pass wrote.
+    fn is_there(&self) -> bool {
+        crate::fleet_agents::reads_as(&self.path, Some(self.stamped.as_bytes()))
+    }
+}
+
+/// The blob of each helper as the mark is to name it, and the texts that may still
+/// be there in their place: what is `on_disk` now, and what the old mark says
+/// another pass was writing. `to_write` are the helpers this pass writes.
 ///
-/// The skill's manifest — `rel_path == SKILL.md`, and only that file — is
-/// written through [`crate::provenance::with_provenance`], so it carries the
-/// same `qontinui-provenance:` frontmatter key every provisioned command body
-/// carries, with `canonical=qontinui-claude-config:.claude/skills/<name>/SKILL.md`
-/// (plus `canonical_sha=` when the canonical rung supplied it). Every other
-/// file is written byte-for-byte: a helper script or a nested reference file
-/// has no frontmatter to carry a key, and a key line in a `.sh` is a syntax
-/// error. Those files' provenance is the ledger row
-/// (`capability_manifest::ProvisionReport`) this pass records.
-///
-/// One fallible unit so the caller can turn any of the three failures into a
-/// single per-file skip.
-fn write_provisioned_file(
-    path: &Path,
+/// A helper the runner wrote and no longer ships stays in the mark for as long as
+/// it is there, or an edit to it would go unnoticed in a folder git does not list.
+fn helper_blobs<'a>(
+    on_disk: &helpers::RunnersCopy,
+    to_write: impl Iterator<Item = (&'a String, &'a String)>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<(String, String)>,
+) {
+    use crate::provenance::git_blob_id;
+    let mut blobs = std::collections::BTreeMap::new();
+    let mut replaced = Vec::new();
+    for (rel, text) in to_write {
+        let new = git_blob_id(text.as_bytes());
+        let now = on_disk.helpers.get(rel);
+        if now.is_none_or(|bytes| bytes != text.as_bytes()) {
+            let mut old: Vec<String> = on_disk.mark.as_ref().map_or_else(Vec::new, |mark| {
+                mark.helper_blob(rel)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            });
+            old.extend(now.map(|bytes| git_blob_id(bytes)));
+            old.dedup();
+            old.retain(|blob| *blob != new);
+            replaced.extend(old.into_iter().map(|blob| (rel.clone(), blob)));
+        }
+        blobs.insert(rel.clone(), new);
+    }
+    for (rel, bytes) in &on_disk.helpers {
+        // On a file system that ignores case, a renamed helper is one file under
+        // both names.
+        if !blobs.keys().any(|name| name.eq_ignore_ascii_case(rel)) {
+            blobs.insert(rel.clone(), git_blob_id(bytes));
+        }
+    }
+    (blobs, replaced)
+}
+
+/// What is on disk of the skill `name`, or the reason why it belongs to the user
+/// and must be kept whole. A file git tracks is not asked about: the pass skips it
+/// anyway, and git can bring it back.
+fn runners_copy(
+    skills_dir: &Path,
+    name: &str,
+    files: &qontinui_types::agent_text_units::AgentTextUnitFiles,
+    tracked: &crate::provision_guard::TrackedPaths,
+    mirror: Option<&crate::canonical_corpus::Mirror>,
+) -> Result<helpers::RunnersCopy, capability_manifest::SkipReason> {
+    let relative = Path::new(name).join(SKILL_MANIFEST);
+    let path = skills_dir.join(&relative);
+    // Read before it is judged, so that the write can tell whether it still is
+    // what was judged.
+    let mut manifest = None;
+    if !tracked.contains(&relative) {
+        if let Some(why) = helpers::not_a_plain_file(skills_dir, &relative) {
+            return Err(capability_manifest::SkipReason::OperatorAuthored(why));
+        }
+        manifest = std::fs::read(&path).ok();
+        let shipped = files.get(SKILL_MANIFEST).map_or("", String::as_str);
+        let canonical = crate::provenance::skill_canonical(name);
+        if let Some(reason) = crate::fleet_commands::users_own(&path, &canonical, shipped) {
+            return Err(reason);
+        }
+    }
+    helpers::runners_helpers(skills_dir, name, files, tracked, mirror)
+        .map(|found| helpers::RunnersCopy { manifest, ..found })
+        .map_err(capability_manifest::SkipReason::OperatorAuthored)
+}
+
+/// [`provision_fleet_skills_with`] and no mirror: a test never reads the real one.
+#[cfg(test)]
+pub(crate) fn provision_fleet_skills_into(
+    skills_dir: &Path,
+    registry: &AgentSkillRegistry,
+    canonical: Option<&crate::canonical_corpus::CanonicalSkills>,
+) -> std::io::Result<ProvisionReport> {
+    provision_fleet_skills_with(skills_dir, registry, canonical, None)
+}
+
+/// A skill's `SKILL.md` as it goes to disk, and only that file: through
+/// [`crate::provenance`], so it carries the same `qontinui-provenance:`
+/// frontmatter key every provisioned command body carries, with
+/// `canonical=qontinui-claude-config:.claude/skills/<name>/SKILL.md` (plus
+/// `canonical_sha=` when the canonical rung supplied it, and [`helper_blobs`]).
+/// Every other file is written byte-for-byte: a helper script or a nested
+/// reference file has no frontmatter to carry a key, and a key line in a `.sh` is
+/// a syntax error. Those files' provenance is the ledger row
+/// (`capability_manifest::ProvisionReport`) the pass records.
+fn stamped_manifest(
     skill_name: &str,
-    rel_path: &str,
     text: &str,
     source: &SkillSource<'_>,
-) -> std::io::Result<()> {
+    blobs: &std::collections::BTreeMap<String, String>,
+    replaced: &[(String, String)],
+) -> String {
+    crate::provenance::with_provenance_and_helpers(
+        &crate::provenance::skill_canonical(skill_name),
+        text,
+        source.stamp_source(),
+        source.canonical_sha(),
+        blobs,
+        replaced,
+    )
+}
+
+/// Create `path`'s parent and put `text` there, whole or not at all, with the mode
+/// `mode`, provided that `before` is still what is there and `may_write` agrees.
+///
+/// One fallible unit so the caller can turn any of the failures into a single
+/// per-file skip.
+fn write_provisioned_file(
+    path: &Path,
+    text: &str,
+    mode: u32,
+    before: Option<&[u8]>,
+    may_write: impl Fn() -> bool,
+) -> std::io::Result<Refreshed> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if rel_path == SKILL_MANIFEST {
-        std::fs::write(
-            path,
-            crate::provenance::with_provenance(
-                &crate::provenance::skill_canonical(skill_name),
-                text,
-                source.stamp_source(),
-                source.canonical_sha(),
-            ),
-        )?;
-    } else {
-        std::fs::write(path, text)?;
-    }
-    apply_mode(path, source.mode(rel_path))
+    // Atomic: a helper cut short by a crash would read as the user's edit and keep
+    // its skill as it is from then on.
+    let permissions = permissions(mode);
+    crate::fleet_agents::refresh_atomically(path, text.as_bytes(), permissions, before, may_write)
 }
 
-/// Set the provisioned file's Unix mode — see [`SkillSource::mode`] for which
-/// mode each source gives a file, and the module docs for why an account file
-/// is never executable.
+/// The provisioned file's Unix mode — see [`SkillSource::mode`] for which mode
+/// each source gives a file, and the module docs for why an account file is never
+/// executable.
 #[cfg(unix)]
-fn apply_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+fn permissions(mode: u32) -> Option<std::fs::Permissions> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    Some(std::fs::Permissions::from_mode(mode))
 }
 
 /// Windows has no executable bit; `bash script.sh` runs regardless.
 #[cfg(not(unix))]
-fn apply_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
+fn permissions(_mode: u32) -> Option<std::fs::Permissions> {
+    None
 }
 
 #[cfg(test)]
@@ -843,33 +1090,27 @@ mod tests {
         );
     }
 
+    /// A second pass refreshes what this runner wrote and keeps a skill whose
+    /// SKILL.md somebody changed.
     #[test]
-    fn provision_is_idempotent_overwrite() {
+    fn a_second_pass_rewrites_its_own_skills_and_keeps_an_edited_one() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let skills_dir = tmp.path().join(".claude").join("skills");
 
         let first = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
             .expect("first provision");
         assert!(first.skipped.is_empty(), "nothing here is git-tracked");
-
-        // Corrupt one provisioned file, then re-provision: the second pass must
-        // restore it rather than skip it as already-present.
-        let victim = skills_dir.join("coord-revive").join(SKILL_MANIFEST);
-        std::fs::write(&victim, b"CLOBBERED").expect("clobber");
-
-        let second = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
+        let again = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
             .expect("second provision");
-        assert_eq!(
-            (first.written, first.skipped.len()),
-            (second.written, second.skipped.len()),
-            "both passes should write the same count"
-        );
+        assert_eq!((first.written, 0), (again.written, again.skipped.len()));
 
-        let restored = std::fs::read(&victim).expect("read restored");
-        assert_ne!(
-            restored, b"CLOBBERED",
-            "re-provisioning must overwrite a modified file, not leave it"
-        );
+        let mine = skills_dir.join("coord-revive").join(SKILL_MANIFEST);
+        std::fs::write(&mine, b"My own skill.\n").expect("write mine");
+        let third = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
+            .expect("third provision");
+        assert_eq!(third.skipped.len(), 1);
+        assert_eq!(third.skipped[0].unit, "coord-revive/*");
+        assert_eq!(std::fs::read(&mine).expect("read mine"), b"My own skill.\n");
     }
 
     /// UNKNOWN inside a repository (a linked-worktree `.git` FILE pointing at a
@@ -917,8 +1158,9 @@ mod tests {
 
     /// The other half of the per-skill rule: with the probe UNKNOWN inside a
     /// repository, a skill directory holding a helper but NO `SKILL.md` is not
-    /// kept — it is written whole, the stale helper overwritten, and no
-    /// `ProbeUnknownInRepo` skip is recorded for it.
+    /// kept — it is written whole, an older helper of the runner's refreshed, and
+    /// no `ProbeUnknownInRepo` skip is recorded for it. A helper nobody knows
+    /// keeps the skill, mark or no mark.
     #[test]
     fn an_unanswered_probe_inside_a_repo_writes_a_skill_without_a_manifest_whole() {
         let tmp = tempfile::tempdir().expect("create tempdir");
@@ -929,27 +1171,31 @@ mod tests {
         )
         .unwrap();
         let skills_dir = tmp.path().join(".claude").join("skills");
-        let dir = skills_dir.join("coord-revive");
+        let dir = skills_dir.join("pr-status");
         std::fs::create_dir_all(&dir).unwrap();
-        let helper = dir.join("coord-revive.sh");
-        std::fs::write(&helper, b"# stale helper\n").unwrap();
+        let helper = dir.join("pr-status.sh");
+        std::fs::write(&helper, V1_0_13_PR_STATUS_SH).unwrap();
+        let unknown = skills_dir.join("coord-revive").join("coord-revive.sh");
+        std::fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+        std::fs::write(&unknown, b"# whose is this?\n").unwrap();
 
         let out = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
             .expect("provision");
 
         assert!(
-            !out.skipped
-                .iter()
-                .any(|s| s.unit.starts_with("coord-revive")),
+            !out.skipped.iter().any(|s| s.unit.starts_with("pr-status")),
             "a skill with no SKILL.md is written whole, got {:?}",
             out.skipped
         );
         assert!(dir.join(SKILL_MANIFEST).exists(), "its SKILL.md is written");
         assert_ne!(
             std::fs::read_to_string(&helper).unwrap(),
-            "# stale helper\n",
-            "the stale helper is overwritten so the skill is one build"
+            V1_0_13_PR_STATUS_SH,
+            "the older helper is overwritten so the skill is one build"
         );
+        assert!(kept_reason(&out, "coord-revive").contains("coord-revive.sh"));
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"# whose is this?\n");
+        assert!(!unknown.with_file_name(SKILL_MANIFEST).exists());
     }
 
     /// A destination that is TRACKED by the enclosing git repository must be
@@ -1004,34 +1250,605 @@ mod tests {
     }
 
     /// The untracked arm: same repo, same directory, but the file is not in the
-    /// index — so the pre-existing overwrite behaviour is unchanged. This is the
-    /// arm that keeps a fresh agent worktree fully provisioned.
+    /// index. Git could not bring it back, so it is kept, and every other skill
+    /// is still written.
     #[test]
-    fn an_untracked_destination_inside_a_repo_is_still_written() {
+    fn an_untracked_skill_of_the_users_own_is_kept() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let skills_dir = tmp.path().join(".claude").join("skills");
         std::fs::create_dir_all(skills_dir.join("coord-revive")).unwrap();
         crate::provision_guard::test_support::git_init(tmp.path());
 
         let dst = skills_dir.join("coord-revive").join(SKILL_MANIFEST);
-        std::fs::write(&dst, b"stale, untracked\n").unwrap();
+        std::fs::write(&dst, b"mine, not committed yet\n").unwrap();
         // Deliberately NOT `git add`ed.
 
         let out = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
             .expect("provision");
 
-        assert!(
-            out.skipped.is_empty(),
-            "nothing is tracked, so nothing is skipped"
-        );
-        let embedded = FLEET_SKILLS
-            .get_file(std::path::Path::new("coord-revive").join(SKILL_MANIFEST))
-            .expect("coord-revive/SKILL.md is embedded");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"mine, not committed yet\n");
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        assert!(out.written > 0);
+    }
+
+    // -- helper files, which carry no mark of their own ------------------------
+
+    /// The skill `pr-status` as v1.0.13 bundled it
+    /// (`git show v1.0.13:src-tauri/src/fleet_skills/pr-status/<file>`).
+    const V1_0_13_PR_STATUS_MD: &str =
+        include_str!("../tests/fixtures/fleet_skills_v1_0_13/pr-status.SKILL.md.txt");
+    const V1_0_13_PR_STATUS_SH: &str =
+        include_str!("../tests/fixtures/fleet_skills_v1_0_13/pr-status.pr-status.sh.txt");
+
+    /// Why `out` kept the skill `name` whole as the user's own.
+    fn kept_reason(out: &ProvisionReport, name: &str) -> String {
+        let unit = format!("{name}/*");
+        let skip = out.skipped.iter().find(|s| s.unit == unit);
+        match skip.map(|s| &s.reason) {
+            Some(capability_manifest::SkipReason::OperatorAuthored(why)) => why.clone(),
+            _ => panic!("{name} was not kept as the user's: {:?}", out.skipped),
+        }
+    }
+
+    /// Put `pr-status` on disk as v1.0.13 left it: its `SKILL.md` with the mark
+    /// of that time, which names no helpers, and `helper` beside it.
+    fn lay_down_v1_0_13(skills_dir: &Path, source: &str, sha: Option<&str>, helper: &str) {
+        let dir = skills_dir.join("pr-status");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = crate::provenance::skill_canonical("pr-status");
+        let manifest =
+            crate::provenance::with_provenance(&canonical, V1_0_13_PR_STATUS_MD, source, sha);
+        assert!(!manifest.contains("helpers="));
+        std::fs::write(dir.join(SKILL_MANIFEST), manifest).unwrap();
+        std::fs::write(dir.join("pr-status.sh"), helper).unwrap();
+    }
+
+    /// The embedded texts of `pr-status`: its `SKILL.md` and its helper.
+    fn embedded_pr_status() -> (String, String) {
+        let skills = embedded_skills();
+        let skill = skills.iter().find(|s| s.name == "pr-status").unwrap();
+        (
+            skill.files[SKILL_MANIFEST].clone(),
+            skill.files["pr-status.sh"].clone(),
+        )
+    }
+
+    /// What `git status` says about untracked files, one line each.
+    fn git_status(dir: &Path) -> String {
+        let o = crate::process_helpers::no_window("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .expect("git status");
+        String::from_utf8(o.stdout).unwrap()
+    }
+
+    /// A helper the user edited is theirs, and the skill stays as it is: a new
+    /// `SKILL.md` beside an old helper would disagree with it. The runner told
+    /// git to ignore the folder, so that line goes too.
+    #[test]
+    fn an_edited_helper_keeps_its_skill_whole_and_shows_in_git_status() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let registry = AgentSkillRegistry::new();
+        provision_fleet_skills_into(&skills_dir, &registry, None).expect("first pass");
+
+        let dir = skills_dir.join("pr-status");
+        let marked = std::fs::read_to_string(dir.join(SKILL_MANIFEST)).unwrap();
+        let mark = crate::provenance::provenance_consistent(&marked).expect("a mark");
+        let (_, helper) = embedded_pr_status();
         assert_eq!(
-            manifest_body(&dst).as_bytes(),
-            embedded.contents(),
-            "an untracked destination is overwritten exactly as before"
+            mark.helper_blob("pr-status.sh"),
+            Some(crate::provenance::git_blob_id(helper.as_bytes()).as_str())
         );
+
+        let mine = format!("{helper}# my own line\n");
+        std::fs::write(dir.join("pr-status.sh"), &mine).expect("edit the helper");
+        assert_eq!(git_status(tmp.path()), "", "the first pass's line hides it");
+        let out = provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        let why = kept_reason(&out, "pr-status");
+        assert!(why.contains("pr-status.sh differs"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pr-status.sh")).unwrap(),
+            mine
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(SKILL_MANIFEST)).unwrap(),
+            marked
+        );
+        assert_eq!(
+            git_status(tmp.path()),
+            "?? .claude/skills/pr-status/SKILL.md\n?? .claude/skills/pr-status/pr-status.sh\n"
+        );
+    }
+
+    /// An edited `SKILL.md` makes the skill the user's as well, and git shows it.
+    #[test]
+    fn a_kept_skill_shows_in_git_status() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let registry = AgentSkillRegistry::new();
+        provision_fleet_skills_into(&skills_dir, &registry, None).expect("first pass");
+        std::fs::write(
+            skills_dir.join("preflight").join(SKILL_MANIFEST),
+            "My own.\n",
+        )
+        .expect("write mine");
+        provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+        assert_eq!(
+            git_status(tmp.path()),
+            "?? .claude/skills/preflight/SKILL.md\n"
+        );
+    }
+
+    /// An untouched skill of v1.0.13 reaches this version's text, although its
+    /// mark names no helpers and its helper has changed since: the list of texts
+    /// the runner shipped knows it. Neither a mirror nor a commit is needed, and
+    /// CRLF line ends are no edit.
+    #[test]
+    fn an_untouched_skill_of_v1_0_13_is_brought_to_this_versions_text() {
+        let (manifest, helper) = embedded_pr_status();
+        assert_ne!(helper, V1_0_13_PR_STATUS_SH, "the fixture proves nothing");
+        for (source, sha, old) in [
+            ("builtin", None, V1_0_13_PR_STATUS_SH.to_string()),
+            (
+                "canonical",
+                Some("0123456789ab"),
+                V1_0_13_PR_STATUS_SH.to_string(),
+            ),
+            ("builtin", None, V1_0_13_PR_STATUS_SH.replace('\n', "\r\n")),
+        ] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let skills_dir = tmp.path().join(".claude").join("skills");
+            lay_down_v1_0_13(&skills_dir, source, sha, &old);
+            let out = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
+                .expect("provision");
+            assert!(out.skipped.is_empty(), "{source}: {:?}", out.skipped);
+            let dir = skills_dir.join("pr-status");
+            assert_eq!(manifest_body(&dir.join(SKILL_MANIFEST)), manifest);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("pr-status.sh")).unwrap(),
+                helper
+            );
+        }
+    }
+
+    /// For a helper the list does not know, a `source=canonical` mark leads to
+    /// the commit it names. Found there, the helper is the runner's; different
+    /// there, it is the user's; and where the commit cannot be read nobody knows,
+    /// so it is kept as well and the reason says so.
+    #[test]
+    fn a_canonical_mark_without_helper_hashes_is_checked_at_its_commit() {
+        use crate::canonical_corpus::test_support::{mirror, remote_with};
+        let never_bundled = "#!/bin/sh\necho served between two builds\n";
+        let fixture = tempfile::tempdir().unwrap();
+        let url = remote_with(
+            fixture.path(),
+            &[
+                (".claude/skills/pr-status/SKILL.md", V1_0_13_PR_STATUS_MD),
+                (".claude/skills/pr-status/pr-status.sh", never_bundled),
+            ],
+        );
+        let held = mirror(fixture.path(), &url);
+        let sha = held.refresh().expect("refresh").short().to_string();
+        let edited = format!("{never_bundled}# mine\n");
+
+        let run = |sha: &str, helper: &str, mirror| {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let skills_dir = tmp.path().join(".claude").join("skills");
+            lay_down_v1_0_13(&skills_dir, "canonical", Some(sha), helper);
+            let registry = AgentSkillRegistry::new();
+            let out =
+                provision_fleet_skills_with(&skills_dir, &registry, None, mirror).expect("pass");
+            let path = skills_dir.join("pr-status").join("pr-status.sh");
+            (out, std::fs::read_to_string(path).unwrap())
+        };
+
+        let (out, now) = run(&sha, never_bundled, Some(&held));
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        assert_eq!(now, embedded_pr_status().1);
+
+        let (out, now) = run(&sha, &edited, Some(&held));
+        let why = kept_reason(&out, "pr-status");
+        assert!(why.contains("pr-status.sh differs from"), "{why}");
+        assert_eq!(now, edited);
+
+        for (sha, mirror) in [("0123456789ab", Some(&held)), (sha.as_str(), None)] {
+            let (out, now) = run(sha, never_bundled, mirror);
+            let why = kept_reason(&out, "pr-status");
+            assert!(
+                why.contains("pr-status.sh has an origin that could not be read"),
+                "{why}"
+            );
+            assert_eq!(now, never_bundled, "what cannot be checked is kept");
+        }
+    }
+
+    /// The hashes in the mark are enough for a text that was never bundled: a
+    /// served helper the user left alone follows the next version of it.
+    #[test]
+    fn a_marked_helper_that_was_never_bundled_is_refreshed() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let pass = |helper: &str| {
+            let registry = registry_with(vec![skill_unit(
+                "pr-status",
+                bundle(&[("SKILL.md", "# served\n"), ("lib/own tool.sh", helper)]),
+            )]);
+            provision_fleet_skills_into(&skills_dir, &registry, None).expect("provision")
+        };
+        let helper = skills_dir.join("pr-status").join("lib/own tool.sh");
+        pass("echo 1\n");
+        let out = pass("echo 2\n");
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        assert_eq!(std::fs::read_to_string(&helper).unwrap(), "echo 2\n");
+
+        std::fs::write(&helper, "echo mine\n").unwrap();
+        let out = pass("echo 3\n");
+        assert!(kept_reason(&out, "pr-status").contains("lib/own tool.sh differs"));
+        assert_eq!(std::fs::read_to_string(&helper).unwrap(), "echo mine\n");
+    }
+
+    /// A skill's files are replaced by a rename, so a crash leaves the old text or
+    /// the new one and never a part of it, which would read as the user's edit. A
+    /// hard link shows which it was: written in place, the other name would change
+    /// too. Git lists no temporary file a crash left, not even in a kept skill.
+    #[test]
+    fn a_skill_file_is_replaced_whole_and_a_leftover_temp_file_is_hidden() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        lay_down_v1_0_13(&skills_dir, "builtin", None, V1_0_13_PR_STATUS_SH);
+        let dir = skills_dir.join("pr-status");
+        let files = [SKILL_MANIFEST, "pr-status.sh"];
+        let before = files.map(|f| {
+            let other_name = tmp.path().join(".git").join(f);
+            std::fs::hard_link(dir.join(f), &other_name).unwrap();
+            (std::fs::read(&other_name).unwrap(), other_name)
+        });
+        for f in files {
+            let temp = crate::fleet_agents::temp_file_beside(&dir.join(f)).unwrap();
+            temp.keep().unwrap();
+        }
+
+        let registry = AgentSkillRegistry::new();
+        let out = provision_fleet_skills_into(&skills_dir, &registry, None).expect("provision");
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        for (f, (old, other_name)) in files.iter().zip(&before) {
+            assert_ne!(
+                &std::fs::read(dir.join(f)).unwrap(),
+                old,
+                "{f} is refreshed"
+            );
+            assert_eq!(&std::fs::read(other_name).unwrap(), old, "{f} by a rename");
+        }
+        assert_eq!(git_status(tmp.path()), "");
+
+        std::fs::write(dir.join("pr-status.sh"), "mine\n").unwrap();
+        provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+        assert_eq!(
+            git_status(tmp.path()),
+            "?? .claude/skills/pr-status/SKILL.md\n?? .claude/skills/pr-status/pr-status.sh\n"
+        );
+    }
+
+    /// A pass over `skills_dir` in which the account supplies `pr-status` with the
+    /// helpers `files`, a text that was never bundled.
+    fn served_pass(skills_dir: &Path, files: &[(&str, &str)]) -> ProvisionReport {
+        let mut all = vec![("SKILL.md", "# served\n")];
+        all.extend_from_slice(files);
+        let mut registry = AgentSkillRegistry::from_embedded(&[]);
+        let units = vec![skill_unit("pr-status", bundle(&all))];
+        assert_eq!(registry.set_overrides(units, AgentSkillSource::Served), 1);
+        provision_fleet_skills_into(skills_dir, &registry, None).expect("provision")
+    }
+
+    /// Whatever write a pass fails or is cut short at, the next version still
+    /// knows each helper on disk as the runner's, and ends with the plain mark.
+    #[test]
+    fn a_pass_that_ends_early_leaves_no_helper_that_reads_as_the_users() {
+        // The writes of a pass that changes two helpers: SKILL.md, both, SKILL.md.
+        for works in 0..=4usize {
+            for only_one_fails in [false, true] {
+                let tmp = tempfile::tempdir().expect("create tempdir");
+                let skills_dir = tmp.path().join(".claude").join("skills");
+                let texts = |n: &'static str| [("a.sh", n), ("b.sh", n)];
+                served_pass(&skills_dir, &texts("echo 1\n"));
+                let mut seen = 0usize;
+                crate::fleet_agents::test_support::before_each_rename(
+                    move |_| {
+                        seen += 1;
+                        let fails = seen > works && (!only_one_fails || seen == works + 1);
+                        if fails {
+                            return Err(std::io::Error::other("injected"));
+                        }
+                        Ok(())
+                    },
+                    || served_pass(&skills_dir, &texts("echo 2\n")),
+                );
+
+                let out = served_pass(&skills_dir, &texts("echo 3\n"));
+                let case = format!("{works} {only_one_fails}");
+                assert!(out.skipped.is_empty(), "{case}: {:?}", out.skipped);
+                let dir = skills_dir.join("pr-status");
+                for helper in ["a.sh", "b.sh"] {
+                    let now = std::fs::read_to_string(dir.join(helper)).unwrap();
+                    assert_eq!(now, "echo 3\n", "{case}");
+                }
+                let manifest = std::fs::read_to_string(dir.join(SKILL_MANIFEST)).unwrap();
+                assert!(!manifest.contains("replaced="), "{case}: {manifest}");
+            }
+        }
+    }
+
+    /// A second pass with other texts, or with the ones from before, running whole
+    /// between two writes of the first one, leaves no helper that reads as the
+    /// user's either.
+    #[test]
+    fn two_passes_at_once_leave_no_helper_that_reads_as_the_users() {
+        for (at, others) in (1..=4usize).flat_map(|at| [(at, "echo 1\n"), (at, "echo 3\n")]) {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let skills_dir = tmp.path().join(".claude").join("skills");
+            let texts = |n: &'static str| [("a.sh", n), ("b.sh", n)];
+            served_pass(&skills_dir, &texts("echo 1\n"));
+            let (mut seen, other) = (0usize, skills_dir.clone());
+            crate::fleet_agents::test_support::before_each_rename(
+                move |_| {
+                    seen += 1;
+                    if seen == at {
+                        served_pass(&other, &[("a.sh", others), ("b.sh", others)]);
+                    }
+                    Ok(())
+                },
+                || served_pass(&skills_dir, &texts("echo 2\n")),
+            );
+
+            let out = served_pass(&skills_dir, &texts("echo 4\n"));
+            assert!(out.skipped.is_empty(), "{at} {others}: {:?}", out.skipped);
+            for helper in ["a.sh", "b.sh"] {
+                let now = std::fs::read_to_string(skills_dir.join("pr-status").join(helper));
+                assert_eq!(now.unwrap(), "echo 4\n", "{at} {others}");
+            }
+        }
+    }
+
+    /// An edit of `SKILL.md` saved just before the pass shortens its mark stays,
+    /// and git shows it.
+    #[test]
+    fn a_manifest_saved_at_the_last_write_is_kept_and_shows() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        served_pass(&skills_dir, &[("a.sh", "echo 1\n")]);
+        let mut manifest_writes = 0usize;
+        crate::fleet_agents::test_support::before_each_rename(
+            move |dst| {
+                manifest_writes += usize::from(dst.ends_with(SKILL_MANIFEST));
+                if manifest_writes == 2 {
+                    std::fs::write(dst, "mine\n")?;
+                }
+                Ok(())
+            },
+            || served_pass(&skills_dir, &[("a.sh", "echo 2\n")]),
+        );
+        let manifest = skills_dir.join("pr-status").join(SKILL_MANIFEST);
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), "mine\n");
+        assert_eq!(
+            git_status(tmp.path()),
+            "?? .claude/skills/pr-status/SKILL.md\n?? .claude/skills/pr-status/a.sh\n"
+        );
+    }
+
+    /// A file the user puts into a skill's folder shows in git, with helpers in the
+    /// skill or without, and whichever worktree runs the next pass. The skill is
+    /// still the runner's and follows the next version.
+    #[test]
+    fn a_file_added_to_a_skill_shows_in_git_status() {
+        for (one, two) in [
+            (vec![], vec![]),
+            (vec![("a.sh", "echo 1\n")], vec![("a.sh", "echo 2\n")]),
+        ] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            let (main, linked) =
+                crate::provision_exclude::test_support::linked_worktree(tmp.path());
+            let [here, there] = [&main, &linked].map(|w| w.join(".claude").join("skills"));
+            served_pass(&here, &one);
+            served_pass(&there, &one);
+            assert_eq!(git_status(&main) + &git_status(&linked), "");
+
+            std::fs::write(here.join("pr-status").join("mine.md"), "mine\n").unwrap();
+            for skills_dir in [&there, &here, &there] {
+                let out = served_pass(skills_dir, &two);
+                assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+                let status = git_status(&main);
+                assert!(status.contains("pr-status/mine.md"), "{status:?}");
+            }
+        }
+    }
+
+    /// With only `SKILL.md` gone nothing says where an unlisted helper came from, so
+    /// it is kept, and the reason says how to get the skill back.
+    #[test]
+    fn a_skill_without_its_manifest_says_how_to_get_it_back() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        served_pass(&skills_dir, &[("a.sh", "echo 1\n")]);
+        let dir = skills_dir.join("pr-status");
+        std::fs::remove_file(dir.join(SKILL_MANIFEST)).unwrap();
+        let why = kept_reason(
+            &served_pass(&skills_dir, &[("a.sh", "echo 2\n")]),
+            "pr-status",
+        );
+        let advice = format!("delete its whole folder {}", dir.display());
+        assert!(why.contains(&advice), "{why}");
+    }
+
+    /// A helper the skill no longer has stays known for as long as it is there:
+    /// untouched it is no reason to keep the skill, and edited it is one, also
+    /// some passes later, and git shows it.
+    #[test]
+    fn an_edited_helper_that_is_no_longer_shipped_keeps_its_skill() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        served_pass(
+            &skills_dir,
+            &[("a.sh", "echo 1\n"), ("lib/old one.sh", "old\n")],
+        );
+        for text in ["echo 2\n", "echo 3\n"] {
+            let out = served_pass(&skills_dir, &[("a.sh", text)]);
+            assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        }
+        assert_eq!(git_status(tmp.path()), "");
+
+        let dir = skills_dir.join("pr-status");
+        std::fs::write(dir.join("lib/old one.sh"), "mine\n").unwrap();
+        let out = served_pass(&skills_dir, &[("a.sh", "echo 4\n")]);
+        assert!(kept_reason(&out, "pr-status").contains("lib/old one.sh differs"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.sh")).unwrap(),
+            "echo 3\n"
+        );
+        assert!(git_status(tmp.path()).contains("old one.sh"));
+    }
+
+    /// A helper the user saves while the pass is running stays as they saved it,
+    /// and git shows it.
+    #[test]
+    fn a_helper_saved_during_the_pass_is_kept() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        crate::provision_guard::test_support::git_init(tmp.path());
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        lay_down_v1_0_13(&skills_dir, "builtin", None, V1_0_13_PR_STATUS_SH);
+        let out = crate::fleet_agents::test_support::before_each_rename(
+            |dst| {
+                if dst.ends_with("pr-status/pr-status.sh") {
+                    std::fs::write(dst, "mine\n")?;
+                }
+                Ok(())
+            },
+            || provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None),
+        )
+        .expect("provision");
+
+        let helper = skills_dir.join("pr-status").join("pr-status.sh");
+        assert_eq!(std::fs::read_to_string(helper).unwrap(), "mine\n");
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        assert_eq!(
+            git_status(tmp.path()),
+            "?? .claude/skills/pr-status/SKILL.md\n?? .claude/skills/pr-status/pr-status.sh\n"
+        );
+    }
+
+    /// Another skill's `SKILL.md` copied over this one is the user's choice, and
+    /// CRLF line ends alone are not.
+    #[test]
+    fn a_manifest_is_kept_when_copied_and_refreshed_when_only_its_line_ends_changed() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let registry = AgentSkillRegistry::new();
+        lay_down_v1_0_13(&skills_dir, "builtin", None, V1_0_13_PR_STATUS_SH);
+        let manifest = skills_dir.join("pr-status").join(SKILL_MANIFEST);
+        let old = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, old.replace('\n', "\r\n")).unwrap();
+        let out = provision_fleet_skills_into(&skills_dir, &registry, None).expect("first pass");
+        assert!(out.skipped.is_empty(), "got {:?}", out.skipped);
+        assert_eq!(manifest_body(&manifest), embedded_pr_status().0);
+
+        let other = skills_dir.join("preflight").join(SKILL_MANIFEST);
+        std::fs::copy(&other, &manifest).unwrap();
+        let out = provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+        assert!(kept_reason(&out, "pr-status").contains("is a copy of"));
+        assert_eq!(
+            std::fs::read(&manifest).unwrap(),
+            std::fs::read(&other).unwrap()
+        );
+    }
+
+    /// A skill that is no longer bundled gets no pass of its own, so the exclude
+    /// update looks at its mark and at its helpers: untouched it stays hidden,
+    /// edited it shows.
+    #[test]
+    fn an_edited_skill_that_is_no_longer_bundled_shows_in_git_status() {
+        for (file, mine) in [(SKILL_MANIFEST, "No mark.\n"), ("run.sh", "mine\n")] {
+            let tmp = tempfile::tempdir().expect("create tempdir");
+            crate::provision_guard::test_support::git_init(tmp.path());
+            let skills_dir = tmp.path().join(".claude").join("skills");
+            let registry = registry_with(vec![skill_unit(
+                "retired",
+                bundle(&[("SKILL.md", "# retired\n"), ("run.sh", "echo 1\n")]),
+            )]);
+            provision_fleet_skills_into(&skills_dir, &registry, None).expect("first pass");
+            let registry = AgentSkillRegistry::new();
+            provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+            assert_eq!(git_status(tmp.path()), "", "an untouched one stays hidden");
+
+            std::fs::write(skills_dir.join("retired").join(file), mine).unwrap();
+            provision_fleet_skills_into(&skills_dir, &registry, None).expect("third pass");
+            assert_eq!(
+                git_status(tmp.path()),
+                "?? .claude/skills/retired/SKILL.md\n?? .claude/skills/retired/run.sh\n",
+                "{file}"
+            );
+        }
+    }
+
+    /// Linked worktrees share one exclude file: a skill whose helper the user
+    /// edited in one of them stays visible there after a pass in another.
+    #[test]
+    fn a_skill_kept_in_another_worktree_stays_visible_there() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let (main, linked) = crate::provision_exclude::test_support::linked_worktree(tmp.path());
+        let pass = |worktree: &Path| {
+            let skills_dir = worktree.join(".claude").join("skills");
+            provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
+                .expect("a pass");
+        };
+        pass(&main);
+        pass(&linked);
+        assert_eq!(git_status(&main) + &git_status(&linked), "");
+
+        let helper = main.join(".claude/skills/pr-status/pr-status.sh");
+        std::fs::write(helper, "mine\n").unwrap();
+        for worktree in [&linked, &main, &linked] {
+            pass(worktree);
+            assert_eq!(
+                git_status(&main),
+                "?? .claude/skills/pr-status/SKILL.md\n?? .claude/skills/pr-status/pr-status.sh\n"
+            );
+        }
+    }
+
+    /// The runner never writes through a link: neither a linked helper nor a
+    /// linked skill folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_helper_or_skill_folder_is_kept() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let registry = AgentSkillRegistry::new();
+        provision_fleet_skills_into(&skills_dir, &registry, None).expect("first pass");
+
+        let mine = tmp.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let (_, helper) = embedded_pr_status();
+        std::fs::write(mine.join("tool.sh"), &helper).unwrap();
+        let linked = skills_dir.join("pr-status").join("pr-status.sh");
+        std::fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink(mine.join("tool.sh"), &linked).unwrap();
+        let folder = skills_dir.join("preflight");
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(&mine, &folder).unwrap();
+
+        let out = provision_fleet_skills_into(&skills_dir, &registry, None).expect("second pass");
+        assert!(kept_reason(&out, "pr-status").contains("is not a regular file"));
+        assert!(kept_reason(&out, "preflight").contains("is not a real directory"));
+        assert!(!mine.join(SKILL_MANIFEST).exists());
     }
 
     /// A fresh checkout used as a session cwd must not read dirty after a
@@ -1769,43 +2586,47 @@ mod tests {
     }
 
     /// **One unwritable file must not cost the session every skill after it.**
-    ///
-    /// Driven through a destination the provisioner cannot write: a
-    /// pre-existing DIRECTORY where a file belongs. Every other skill still
-    /// lands, and the failure is recorded against the file that caused it.
+    /// The failure is recorded against the file that caused it.
     #[test]
     fn one_unwritable_file_is_skipped_and_the_rest_still_land() {
         let tmp = tempfile::tempdir().expect("create tempdir");
         let skills_dir = tmp.path().join(".claude").join("skills");
-        // `coord-pr-label` sorts first in the embedded bundle, so a naive `?`
-        // here abandoned everything.
-        let blocked = skills_dir.join("coord-pr-label").join(SKILL_MANIFEST);
-        std::fs::create_dir_all(&blocked).expect("occupy the destination with a directory");
+        // It sorts first in the embedded bundle and holds one file, so a naive `?`
+        // here would abandon everything.
+        let out = crate::fleet_agents::test_support::failing_writes(
+            "audience-task-analysis/SKILL.md",
+            || provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None),
+        )
+        .expect("the pass must not abort");
+
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        assert!(matches!(
+            &out.skipped[0].reason,
+            capability_manifest::SkipReason::WriteFailed(why) if why.contains("injected")
+        ));
+        assert!(out.skipped[0].unit.ends_with(SKILL_MANIFEST));
+        assert_eq!(
+            out.written,
+            embedded_skill_file_count() - 1,
+            "every other embedded file must still land"
+        );
+    }
+
+    /// A directory where the `SKILL.md` belongs is nothing this runner made: its
+    /// skill is kept, and every other skill still lands.
+    #[test]
+    fn a_directory_in_place_of_a_manifest_keeps_that_skill() {
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let skills_dir = tmp.path().join(".claude").join("skills");
+        let occupied = skills_dir.join("coord-pr-label").join(SKILL_MANIFEST);
+        std::fs::create_dir_all(&occupied).expect("occupy the destination with a directory");
 
         let out = provision_fleet_skills_into(&skills_dir, &AgentSkillRegistry::new(), None)
             .expect("the pass must not abort");
 
-        assert_eq!(
-            out.skipped.len(),
-            1,
-            "exactly the blocked file: {:?}",
-            out.skipped
-        );
-        assert!(matches!(
-            out.skipped[0].reason,
-            crate::capability_manifest::SkipReason::WriteFailed(_)
-        ));
-        assert!(out.skipped[0].unit.ends_with(SKILL_MANIFEST));
-        assert!(
-            out.written >= embedded_skill_file_count() - 1,
-            "every other embedded file must still land, got {} of {}",
-            out.written,
-            embedded_skill_file_count()
-        );
-        assert!(
-            skills_dir.join("preflight").join(SKILL_MANIFEST).exists(),
-            "a skill sorting AFTER the failure must still be provisioned"
-        );
+        assert_eq!(out.skipped.len(), 1, "got {:?}", out.skipped);
+        assert!(kept_reason(&out, "coord-pr-label").contains("is not a regular file"));
+        assert!(skills_dir.join("preflight").join(SKILL_MANIFEST).exists());
     }
 
     /// A served skill with no embedded counterpart is additive.
