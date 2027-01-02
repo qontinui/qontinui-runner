@@ -1966,10 +1966,17 @@ fn the_wall_clock_budget_is_capped_at_an_hour() {
     assert!(why.contains("max_wall_clock_s"), "{why}");
 }
 
+/// The longest a run may go on after its stop: a whole settle still owed, and the
+/// closing look's own work.
+const LONGEST_GRACE: Duration = ACTION_SETTLE
+    .saturating_add(CHANGE_WAIT)
+    .saturating_add(CLOSING_WORK);
+
 #[tokio::test(start_paused = true)]
 async fn the_work_after_a_stop_is_bounded() {
     // A budget stop whose confirming snapshot never answers still returns,
-    // within POST_STOP_GRACE, as the budget stop.
+    // within the longest grace (its last action had not settled), as the budget
+    // stop.
     let mut app = SimApp::site();
     let mut probe = SimApp::site();
     let _ = run(&mut probe, &request(home(), 2, 5, 60)).await;
@@ -1977,19 +1984,22 @@ async fn the_work_after_a_stop_is_bounded() {
     let started = tokio::time::Instant::now();
     let o = run(&mut app, &request(home(), 2, 5, 60)).await;
     assert_eq!(o.stopped_because, StopReason::BudgetActions);
-    assert!(started.elapsed() <= POST_STOP_GRACE + Duration::from_millis(1));
+    assert!(started.elapsed() <= LONGEST_GRACE + Duration::from_millis(1));
     assert_eq!(
         o.unsettled.closing_look_failed,
         Some(true),
         "the grace ran out: recorded, not dropped"
     );
 
-    // An exhaustion it could not confirm is not claimed.
+    // An exhaustion it could not confirm is not claimed. Nothing was left to
+    // settle, so only the closing work's own time is spent on it.
     let mut full = SimApp::site();
     let _ = run(&mut full, &request(home(), 60, 5, 60)).await;
     let mut app = SimApp::site();
     app.hang_snapshots_from = Some(full.snapshots - 1);
+    let started = tokio::time::Instant::now();
     let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert!(started.elapsed() <= CLOSING_WORK + Duration::from_millis(1));
     assert_eq!(
         o.stopped_because,
         StopReason::FrontierUnsettled,
@@ -2267,7 +2277,7 @@ async fn a_barrier_the_time_budget_cut_short_is_budget_time_and_a_look_shares_on
     // Never past the budget by a second full wait: the budget, plus the
     // bounded post-stop work.
     assert!(
-        started.elapsed() <= Duration::from_secs(6) + POST_STOP_GRACE,
+        started.elapsed() <= Duration::from_secs(6) + LONGEST_GRACE,
         "{:?}",
         started.elapsed()
     );

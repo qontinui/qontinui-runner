@@ -150,6 +150,29 @@ async fn an_action_in_flight_finishes_before_the_run_stops() {
     assert_eq!(ended, ms(3000));
 }
 
+/// The whole settle is still owed when the run stops at 4.5 s, and the app takes
+/// another 4.5 s over the snapshot's barrier and the ledger read: waiting does not
+/// eat into the time for those.
+#[tokio::test(start_paused = true)]
+async fn a_closing_look_on_a_slow_app_has_its_own_time_after_its_waits() {
+    let mut app = two_links();
+    for id in ["x", "y"] {
+        app.after_click.insert(id.into(), vec![]);
+    }
+    // The first look takes two barriers, so the click starts at 4 s.
+    app.barrier_delay = ms(1500);
+    app.ledger_delays.insert(1, ms(3000));
+    app.activate_delay = ms(500);
+    let (o, ended) = stopped_at(&mut app, &request(home(), 60, 5, 60), ms(4200)).await;
+    ended_on_request(&o.expect("a row"), &app);
+    assert_eq!(app.activations.len(), 1);
+    assert_eq!(
+        click_closed(&app),
+        (EdgeOutcome::NoChange, page_node("home").key())
+    );
+    assert_eq!(ended, ms(4500) + ACTION_SETTLE + CHANGE_WAIT + ms(4500));
+}
+
 /// The peek that licenses a click runs from 1.2 s to 1.4 s.
 #[tokio::test(start_paused = true)]
 async fn a_stop_during_the_last_check_before_a_click_keeps_it_from_being_fired() {
@@ -186,9 +209,13 @@ async fn a_stop_is_read_between_two_entries_that_cost_no_action() {
         "id": "linkless", "type": "link", "role": "link", "label": "Go",
         "customActions": [{ "id": "go" }]
     })]);
+    // A start node is checked with the first snapshot, so the second is the look
+    // the entry is chosen at.
+    app.current = Some("home".into());
+    let at_home = ExploreStart::Node(page_node("home").key());
     let stop = CancellationToken::new();
-    app.after_snapshot.insert(1, Change::Stop(stop.clone()));
-    let o = explore(&mut app, &request(home(), 60, 5, 60), &stop)
+    app.after_snapshot.insert(2, Change::Stop(stop.clone()));
+    let o = explore(&mut app, &request(at_home, 60, 5, 60), &stop)
         .await
         .expect("a row");
     assert_eq!(o.unsettled.undrivable, 1, "{:?}", o.unsettled);
@@ -201,12 +228,13 @@ async fn a_stop_is_read_between_two_entries_that_cost_no_action() {
 
 #[tokio::test(start_paused = true)]
 async fn a_run_that_had_already_ended_keeps_its_reason_and_its_closing_look() {
-    // The look that finds the action budget spent is the last thing before the
-    // request.
+    // The start and one click spend the action budget, which the selection finds
+    // right after the look at `A`, the second snapshot. The request comes in
+    // between.
     let mut app = two_links();
     let stop = CancellationToken::new();
-    app.after_snapshot.insert(1, Change::Stop(stop.clone()));
-    let o = explore(&mut app, &request(home(), 1, 5, 60), &stop)
+    app.after_snapshot.insert(2, Change::Stop(stop.clone()));
+    let o = explore(&mut app, &request(home(), 2, 5, 60), &stop)
         .await
         .expect("a row");
     assert_eq!(o.stopped_because, StopReason::BudgetActions);

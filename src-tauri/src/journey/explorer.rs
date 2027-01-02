@@ -1005,10 +1005,12 @@ pub(crate) trait ExploreDriver: Send {
 // The loop
 // ---------------------------------------------------------------------------
 
-/// How long the work AFTER a stop (the confirming snapshot, its barrier and
-/// one ledger read) may take, in total — whatever stopped the run, the time
-/// budget included.
-pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long the work AFTER a stop (the closing snapshot, its barrier, one ledger
+/// read with its graph, and the selection that confirms an exhausted frontier)
+/// may take, in total — whatever stopped the run, the time budget included. What
+/// is still owed of the last action's settle comes on top, [`ACTION_SETTLE`] plus
+/// [`CHANGE_WAIT`] at most, so waiting it out takes no time from that work.
+pub(crate) const CLOSING_WORK: Duration = Duration::from_secs(5);
 
 /// How long after an action or navigation the look that closes its edge waits
 /// (see the module's Settling section).
@@ -1018,10 +1020,6 @@ pub(crate) const ACTION_SETTLE: Duration = Duration::from_secs(1);
 /// and hold still there, and how often the page is peeked at meanwhile.
 pub(crate) const CHANGE_WAIT: Duration = Duration::from_secs(3);
 pub(crate) const CHANGE_POLL: Duration = Duration::from_millis(500);
-
-// The closing look must be able to wait out a whole settle within its grace.
-const _: () =
-    assert!(ACTION_SETTLE.as_millis() + CHANGE_WAIT.as_millis() < POST_STOP_GRACE.as_millis());
 
 /// What a finished loop reports.
 #[derive(Debug, Clone, PartialEq)]
@@ -1868,11 +1866,12 @@ pub(crate) async fn explore<D: ExploreDriver>(
         }
     };
     // Close the last action's pending edge and refresh the reasons of what
-    // was seen — when the app can still be reached — all within
-    // POST_STOP_GRACE. This look also CONFIRMS an exhausted frontier: it is
-    // claimed only when the app answered, fresh, after the selection found
-    // nothing, AND the selection re-run on the ledger as that look left it
-    // still finds nothing activatable. An app that stopped answering is
+    // was seen — when the app can still be reached — all within one grace: what
+    // the last action's settle is still owed, and CLOSING_WORK. This look also
+    // CONFIRMS an exhausted frontier: it is claimed only when the app answered,
+    // fresh, after the selection found nothing, AND the selection re-run on the
+    // ledger as that look left it still finds nothing activatable. An app that
+    // stopped answering is
     // `app_unreachable`; one now behind a login page is `auth_wall`; a
     // runner-side failure to tie the snapshot to a node, an app that answered
     // it with a failure, or a ledger that could not be re-read leaves the
@@ -1885,28 +1884,40 @@ pub(crate) async fn explore<D: ExploreDriver>(
         StopReason::AppUnreachable | StopReason::AuthWall
     ) {
         let exhausted = stopped_because == StopReason::FrontierExhausted;
-        let confirmed = tokio::time::timeout(POST_STOP_GRACE, async {
-            let looked = run
-                .look_within(LookDeadline::new(POST_STOP_GRACE, false))
-                .await;
+        let grace = run.settle_owed + run.change_owed + CLOSING_WORK;
+        let confirmed = tokio::time::timeout(grace, async {
+            let looked = run.look_within(LookDeadline::new(grace, false)).await;
             let graph = match &looked {
-                Ok(_) => run.rows_within(POST_STOP_GRACE).await.ok(),
+                Ok(_) => run.rows_within(grace).await.ok(),
                 Err(_) => None,
             };
             if let Some(g) = &graph {
                 run.accounting.see(g, &run.visited);
             }
-            (looked, graph)
+            // What is still open under an exhausted frontier. An `Err` of the
+            // selection is its own task failing, which is logged.
+            let open = match (&looked, &graph, run.start_key.clone()) {
+                (Ok(here), Some(graph), Some(start_key)) if exhausted => {
+                    let again = run.select(graph, &start_key, here).await.ok();
+                    again.map(|again| {
+                        again.budget_left.len() as u32
+                            + again.skipped.unroutable
+                            + activated_still_open(&run.accounting, graph)
+                    })
+                }
+                _ => None,
+            };
+            (looked, graph.is_some(), open)
         })
         .await;
         let closing_failure = match &confirmed {
-            Ok((Ok(_), Some(_))) => None,
-            Ok((Ok(_), None)) => Some("the ledger could not be re-read after it".to_string()),
-            Ok((Err(Halt::Stop(_, d) | Halt::NoRow(_, d)), _)) => Some(d.clone()),
-            Ok((Err(Halt::DetourRefused), _)) => Some("a refused detour".to_string()),
+            Ok((Ok(_), true, _)) => None,
+            Ok((Ok(_), false, _)) => Some("the ledger could not be re-read after it".to_string()),
+            Ok((Err(Halt::Stop(_, d) | Halt::NoRow(_, d)), ..)) => Some(d.clone()),
+            Ok((Err(Halt::DetourRefused), ..)) => Some("a refused detour".to_string()),
             Err(_) => Some(format!(
-                "it did not finish within the post-stop grace ({} s)",
-                POST_STOP_GRACE.as_secs()
+                "it did not finish within the post-stop grace ({:.1} s)",
+                grace.as_secs_f32()
             )),
         };
         run.unsettled.closing_look_failed = Some(closing_failure.is_some());
@@ -1917,24 +1928,13 @@ pub(crate) async fn explore<D: ExploreDriver>(
             );
         }
         match confirmed {
-            Ok((Ok(here), Some(graph))) if exhausted => match run.start_key.clone() {
-                Some(start_key) => match run.select(&graph, &start_key, &here).await {
-                    Ok(again) => {
-                        run.unsettled.open_at_confirmation = Some(
-                            again.budget_left.len() as u32
-                                + again.skipped.unroutable
-                                + activated_still_open(&run.accounting, &graph),
-                        );
-                        run.unsettled.exhaustion_unconfirmed = Some(false);
-                    }
-                    // Only the selection's own task failing, which is logged.
-                    Err(_) => run.unsettled.exhaustion_unconfirmed = Some(true),
-                },
-                None => run.unsettled.exhaustion_unconfirmed = Some(true),
-            },
+            Ok((_, _, Some(open))) => {
+                run.unsettled.open_at_confirmation = Some(open);
+                run.unsettled.exhaustion_unconfirmed = Some(false);
+            }
             Ok((
                 Err(Halt::Stop(reason @ (StopReason::AppUnreachable | StopReason::AuthWall), d)),
-                _,
+                ..,
             )) if exhausted => {
                 stopped_because = reason;
                 stop_explanation = format!(
