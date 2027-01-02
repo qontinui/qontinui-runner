@@ -27,7 +27,7 @@ struct HeartbeatPayload {
     /// runner API intentionally binds `127.0.0.1` only
     /// (`mcp_api::serve::api_addr`) while `ip` reports the machine's LAN IP.
     /// Consumers (backend fleet registry → mobile) should treat `false` as
-    /// "do not dial `ip:port` directly; use a loopback path (adb reverse)
+    /// "do not dial `ip:port` directly; use the relay
     /// or a proxy". Additive field — backends that don't know it ignore it.
     lan_reachable: bool,
     instance_name: Option<String>,

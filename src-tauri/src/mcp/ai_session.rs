@@ -4281,7 +4281,7 @@ pub mod emergency_quit {
         // teardown's critical path.
         spawn_instance_deregistration(app_state);
 
-        // Bridges, ADB forwards/reverses, and the Python extraction executor,
+        // Bridges, ADB forwards, and the Python extraction executor,
         // under the budget's join slice. Anything still running past the
         // deadline is reaped by the process exit.
         let cleanup_state = app_state.clone();
@@ -4300,15 +4300,15 @@ pub mod emergency_quit {
                         }
                     });
                     rt.block_on(async {
-                        // Release the ADB forwards/reverses the USB scanner
+                        // Release the ADB forwards the USB scanner
                         // installed so they don't linger in
-                        // `adb forward --list` / `adb reverse --list` across
+                        // `adb forward --list` across
                         // runner restarts. Graceful path only — the supervisor
                         // force-kills via `taskkill /F` and this code never
                         // runs for temp runners. See plan
                         // adb-forwarder-port.md §1.6a.
                         if let Some(usb) = cleanup_state.usb_transport.get() {
-                            info!("Shutdown: releasing ADB forwards and reverses");
+                            info!("Shutdown: releasing ADB forwards");
                             usb.release_all().await;
                         }
                     });

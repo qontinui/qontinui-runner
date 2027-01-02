@@ -596,7 +596,7 @@ static API_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::On
 /// consecutive 30-second probes, including on `/web-integration/status`.
 ///
 /// Every remedy for that failure has to travel over the API — `/health`,
-/// `/web-integration/status`, the supervisor's probes, `adb reverse` from the
+/// `/web-integration/status`, the supervisor's probes, the relay for the
 /// mobile app. So the API is precisely the subsystem that must keep answering
 /// while the rest of the process is sick, and it cannot do that from inside the
 /// pool that is sick. Its own runtime means its workers are scheduled by the OS

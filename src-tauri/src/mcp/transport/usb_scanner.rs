@@ -1,15 +1,17 @@
 //! The USB/ADB discovery scanner: every `period` it lists `adb devices`,
-//! reverses the runner's HTTP API port to each attached phone, forwards the
-//! UI Bridge port of each new one and registers it with the
-//! [`PhysicalDeviceRegistry`], and tears both down for phones that left.
+//! forwards the UI Bridge port of each new phone and registers it with the
+//! [`PhysicalDeviceRegistry`], and tears that down for phones that left.
+//!
+//! It opens no way from a phone to the runner's local interface. Earlier
+//! runners did, so it removes the rule such a runner left on a phone.
 //!
 //! It runs under the panic supervisor ([`spawn_adb_scanner`]). A supervisor
 //! restart calls the factory again, so everything a run must share with the
 //! previous one is built ONCE, before the spawn: the [`UsbTransport`] is
 //! published into `AppState::usb_transport` first, and every run drives a
-//! clone of that one transport. A clone shares its forward and reverse maps,
-//! so a rebuilt run and the shutdown `release_all` (`mcp/ai_session.rs`) see
-//! the same `adb forward` / `adb reverse` entries.
+//! clone of that one transport. A clone shares its forward map and its list of
+//! phones already cleared, so a rebuilt run and the shutdown `release_all`
+//! (`mcp/ai_session.rs`) see the same `adb forward` entries.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -154,35 +156,11 @@ impl ScannerRun {
                     continue; // Skip emulators — handled by app_discovery
                 }
 
-                // Reverse the runner HTTP API port back to the device so the
-                // qontinui-mobile app's data path can reach the runner at
-                // `localhost:<port>` on the phone. Without this, USB-attached
-                // phones see "Network request failed". This is independent of
-                // UI Bridge discovery below — the data path is needed whenever
-                // a physical device is attached, registered or not — so it runs
-                // before the already-registered skip. Idempotent + only logged
-                // on first install per serial (re-runs are skipped via the
-                // active_reverses map).
-                if usb_transport
-                    .active_reverses
-                    .lock()
-                    .await
-                    .get(device_id)
-                    .is_none()
-                {
-                    let runner_port = app_state.api_port.load(Ordering::Relaxed);
-                    if let Err(e) = usb_transport
-                        .establish_reverse(device_id, runner_port)
-                        .await
-                    {
-                        tracing::debug!(
-                            "Failed to establish ADB reverse for {} (port {}): {}",
-                            device_id,
-                            runner_port,
-                            e
-                        );
-                    }
-                }
+                // Before the already-registered skip: a phone without a UI
+                // Bridge can hold a leftover rule too.
+                usb_transport
+                    .remove_leftover_reverse(device_id, app_state.api_port.load(Ordering::Relaxed))
+                    .await;
 
                 // Skip devices that already have a live USB transport.
                 // A device entry with empty `transports` (or only
@@ -294,24 +272,6 @@ impl ScannerRun {
                     tracing::info!("USB device disconnected: {}", device.info.id);
                 }
             }
-
-            // Tear down ADB reverses for devices no longer attached. Reverses
-            // are installed for every physical device (even those without a UI
-            // Bridge, which never register in the registry above), so they need
-            // their own disconnect sweep keyed off the live `adb devices` list.
-            let reversed_serials: Vec<String> = {
-                let reverses = usb_transport.active_reverses.lock().await;
-                reverses.keys().cloned().collect()
-            };
-            for serial in reversed_serials {
-                let still_connected = devices
-                    .iter()
-                    .any(|(id, status, _)| id == &serial && status == "device");
-                if !still_connected {
-                    let _ = usb_transport.release_reverse(&serial).await;
-                    tracing::info!("USB device reverse released (disconnected): {}", serial);
-                }
-            }
         }
     }
 }
@@ -319,6 +279,105 @@ impl ScannerRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::sdk_connect_door_tests::{door, FakeAdb};
+
+    const PHONE: &str = "R3CN30ABCDEF";
+    const RUNNER_PORT: u16 = 9876;
+    const REMOVAL: &str = "reverse:killforward:tcp:9876";
+
+    /// Scan `adb`'s phone in `workers` successive runs of the worker, as the
+    /// supervisor rebuilds it, each for at least three whole passes. Returns what
+    /// adb was asked.
+    async fn requests_while_scanning(adb: &FakeAdb, api_port: u16, workers: usize) -> Vec<String> {
+        // A listing first starts the adb server and waits for that program, so
+        // name one that does nothing. Where it cannot be run, nothing starts.
+        let _restore = crate::test_env::EnvVarRestore::capture(&[crate::mcp::adb_helper::ENV_ADB]);
+        let program = tempfile::tempdir().unwrap();
+        let program_path = program.path().join("adb");
+        std::fs::write(&program_path, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let runnable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program_path, runnable).unwrap();
+        }
+        std::env::set_var(crate::mcp::adb_helper::ENV_ADB, &program_path);
+
+        let app_state = AppState::new_for_test();
+        app_state.api_port.store(api_port, Ordering::Relaxed);
+        let transport = published_transport(&app_state.usb_transport);
+        let factory = scanner_factory(
+            transport.clone(),
+            app_state,
+            Arc::new(PhysicalDeviceRegistry::new()),
+            Duration::ZERO,
+            Duration::from_millis(10),
+        );
+        // Every pass ends with the forward it opened, so four of those are at
+        // least three whole passes.
+        let forwards = || {
+            let asked = adb.requests();
+            asked
+                .iter()
+                .filter(|r| r.starts_with("host:forward:"))
+                .count()
+        };
+        for _ in 0..workers {
+            let enough = forwards() + 4;
+            let run = tokio::spawn(factory(Heartbeat(ADB_SCANNER_WORKER)).run());
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while forwards() < enough {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the scanner stopped asking: {:?}",
+                    adb.requests()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            run.abort();
+            let _ = run.await;
+            transport.release_all().await;
+        }
+        adb.requests()
+    }
+
+    fn removals(requests: &[String]) -> usize {
+        requests.iter().filter(|r| *r == REMOVAL).count()
+    }
+
+    /// The runner opens no way from an attached phone to its local interface, in
+    /// the first pass, in later ones, or after the supervisor rebuilt the worker.
+    /// The rule an earlier runner left is removed once. A phone that has no such
+    /// rule counts as settled; any other failure is tried again. The opposite way,
+    /// from the runner to the phone, is still opened (the helper waits for it).
+    #[tokio::test]
+    async fn an_attached_phone_gets_no_way_to_the_local_interface() {
+        let _door = door();
+        let fail = |why: &str| format!("FAIL{:04x}{why}", why.len());
+
+        // Before the runner has bound its port there is no rule it could name.
+        let adb = FakeAdb::start_with_phone(PHONE, "OKAY".to_string()).await;
+        let asked = requests_while_scanning(&adb, 0, 1).await;
+        assert!(
+            !asked.iter().any(|r| r.starts_with("reverse:")),
+            "asked without a port: {asked:?}"
+        );
+
+        for settled in ["OKAY".to_string(), fail("listener 'tcp:9876' not found")] {
+            let adb = FakeAdb::start_with_phone(PHONE, settled.clone()).await;
+            let asked = requests_while_scanning(&adb, RUNNER_PORT, 2).await;
+            let opened: Vec<_> = asked
+                .iter()
+                .filter(|r| r.starts_with("reverse:forward:"))
+                .collect();
+            assert!(opened.is_empty(), "a way was opened: {opened:?}");
+            assert_eq!(removals(&asked), 1, "the phone said {settled}: {asked:?}");
+        }
+
+        let adb = FakeAdb::start_with_phone(PHONE, fail("internal error")).await;
+        let asked = requests_while_scanning(&adb, RUNNER_PORT, 1).await;
+        assert!(removals(&asked) > 1, "not tried again: {asked:?}");
+    }
 
     /// What a supervisor restart does: call the factory a second time. Both
     /// runs, and the cell the shutdown handler reads, hold the SAME forward
@@ -349,10 +408,6 @@ mod tests {
         assert!(Arc::ptr_eq(
             &first.transport.active_forwards,
             &published.active_forwards
-        ));
-        assert!(Arc::ptr_eq(
-            &second.transport.active_reverses,
-            &published.active_reverses
         ));
     }
 

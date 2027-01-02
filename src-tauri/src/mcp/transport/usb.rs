@@ -1,9 +1,12 @@
 //! USB/ADB transport for physical Android device connections.
 //!
 //! Plan 1A refactor: every ADB operation this transport performs (device
-//! listing, shell, screenshot, logcat, forward/reverse establish, forward/
-//! reverse per-rule removal) goes through the pure-Rust `adb_client` crate
-//! via `mcp::adb_helper`. No subprocess fallback remains.
+//! listing, shell, screenshot, logcat, forward establish and removal) goes
+//! through `mcp::adb_helper`, which speaks to the adb server itself or through
+//! the pure-Rust `adb_client` crate. No subprocess fallback remains.
+//!
+//! Forwards lead from this machine to the phone. Nothing here opens the other
+//! way: a phone on a cable is another device, and the relay is its way in.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,30 +22,28 @@ use crate::mcp::adb_helper;
 
 /// Manages ADB port forwards for connected Android devices.
 ///
-/// All ADB I/O goes through `adb_helper` (the pure-Rust `adb_client` crate);
+/// All ADB I/O goes through `adb_helper`;
 /// no subprocess fallback is needed.
 ///
 /// `Clone` is cheap — both registries are `Arc<Mutex<_>>` shared across clones.
 /// We rely on cloning so the shutdown handler (`mcp/ai_session.rs`) can call
-/// `release_all` on the same forward/reverse registries the USB scanner
+/// `release_all` on the same forward registry the USB scanner
 /// (`usb_scanner.rs`) drives — every supervised run of it holds a clone of the
 /// one transport published into `AppState::usb_transport`.
 #[derive(Clone)]
 pub struct UsbTransport {
     /// Maps ADB serial number → locally forwarded TCP port.
     pub active_forwards: Arc<Mutex<HashMap<String, u16>>>,
-    /// Maps ADB serial number → device-side port currently reversed back to the
-    /// runner HTTP API (`adb reverse tcp:<port> tcp:<port>`). Tracked so the
-    /// shutdown / disconnect paths can remove exactly the rules this process
-    /// installed, rather than nuking every reverse on the machine.
-    pub active_reverses: Arc<Mutex<HashMap<String, u16>>>,
+    /// Maps ADB serial number → whether the reverse rule of an earlier runner is
+    /// known to be gone ([`UsbTransport::remove_leftover_reverse`]).
+    cleared_reverses: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl UsbTransport {
     pub fn new() -> Self {
         Self {
             active_forwards: Arc::new(Mutex::new(HashMap::new())),
-            active_reverses: Arc::new(Mutex::new(HashMap::new())),
+            cleared_reverses: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -122,77 +123,33 @@ impl UsbTransport {
         Ok(())
     }
 
-    /// Establish an `adb reverse tcp:<runner_port> tcp:<runner_port>` so the
-    /// USB-attached device can reach the runner's HTTP API (default 9876) at
-    /// `localhost:<runner_port>` on the phone.
+    /// Remove the reverse rule for `runner_port` that an earlier runner left on
+    /// the phone: runners used to open one, and it outlives a crash or a kill.
     ///
-    /// This is the data-path counterpart to [`establish_forward`] (which is the
-    /// control-path: host → device UI Bridge). Without it, qontinui-mobile's
-    /// requests to the runner API fail with "Network request failed" because
-    /// nothing on the phone serves that port. Same port on both ends — the
-    /// device dials the identical port number it would use on the host.
-    ///
-    /// Idempotent: adb overwrites an identical reverse rule without erroring, so
-    /// this is safe to re-run on every scan tick. Records the rule for teardown.
-    ///
-    /// [`establish_forward`]: UsbTransport::establish_forward
-    pub async fn establish_reverse(
-        &self,
-        adb_serial: &str,
-        runner_port: u16,
-    ) -> Result<(), TransportError> {
-        adb_helper::reverse_tcp(adb_serial.to_string(), runner_port, runner_port)
-            .await
-            .map_err(|e| TransportError::ForwardFailed {
-                device_id: adb_serial.to_string(),
-                reason: e,
-            })?;
-
-        info!(
-            serial = %adb_serial,
-            runner_port,
-            "ADB reverse established (device -> runner API)"
-        );
-
-        self.active_reverses
-            .lock()
-            .await
-            .insert(adb_serial.to_string(), runner_port);
-
-        Ok(())
-    }
-
-    /// Remove the ADB reverse for the given device and clean up the map entry.
-    pub async fn release_reverse(&self, adb_serial: &str) -> Result<(), TransportError> {
-        let port = {
-            let reverses = self.active_reverses.lock().await;
-            match reverses.get(adb_serial).copied() {
-                Some(p) => p,
-                None => {
-                    debug!(serial = %adb_serial, "release_reverse: no active reverse found");
-                    return Ok(());
-                }
-            }
-        };
-
-        if let Err(e) = adb_helper::reverse_remove(adb_serial.to_string(), port).await {
-            warn!(
-                serial = %adb_serial,
-                port,
-                error = %e,
-                "Failed to remove ADB reverse (device may be disconnected)"
-            );
+    /// Done once per phone for the life of this process, so a rule somebody sets
+    /// by hand afterwards stays. Until the phone answers that the rule is gone, or
+    /// that it has none, the next call tries again. Port 0 is a runner that has not
+    /// bound its port yet.
+    pub async fn remove_leftover_reverse(&self, adb_serial: &str, runner_port: u16) {
+        let known = self.cleared_reverses.lock().await.get(adb_serial).copied();
+        if runner_port == 0 || known == Some(true) {
+            return;
         }
-
-        let mut reverses = self.active_reverses.lock().await;
-        reverses.remove(adb_serial);
-
-        debug!(serial = %adb_serial, port, "ADB reverse released");
-        Ok(())
+        let answer = adb_helper::reverse_remove(adb_serial.to_string(), runner_port).await;
+        let mut cleared = self.cleared_reverses.lock().await;
+        cleared.insert(adb_serial.to_string(), answer.is_ok());
+        match answer {
+            Ok(removed) => {
+                info!(serial = %adb_serial, runner_port, removed, "Leftover ADB reverse settled")
+            }
+            Err(e) if known.is_none() => {
+                warn!(serial = %adb_serial, runner_port, error = %e, "ADB reverse not removed, will retry")
+            }
+            Err(e) => debug!(serial = %adb_serial, error = %e, "ADB reverse still not removed"),
+        }
     }
 
-    /// Release all active forwards and reverses. Errors are logged but do not
-    /// stop teardown.
+    /// Release all active forwards. Errors are logged but do not stop teardown.
     pub async fn release_all(&self) {
         let serials: Vec<String> = {
             let forwards = self.active_forwards.lock().await;
@@ -201,16 +158,6 @@ impl UsbTransport {
         for serial in serials {
             if let Err(e) = self.release_forward(&serial).await {
                 warn!(serial = %serial, error = %e, "Error releasing ADB forward");
-            }
-        }
-
-        let reverse_serials: Vec<String> = {
-            let reverses = self.active_reverses.lock().await;
-            reverses.keys().cloned().collect()
-        };
-        for serial in reverse_serials {
-            if let Err(e) = self.release_reverse(&serial).await {
-                warn!(serial = %serial, error = %e, "Error releasing ADB reverse");
             }
         }
     }
@@ -248,6 +195,8 @@ mod tests {
     /// and the stale entry must be gone all the same.
     #[tokio::test]
     async fn establish_forward_releases_the_forward_already_held_for_the_serial() {
+        // No adb server answers, and no other test points this one at a stand-in.
+        let _door = crate::mcp::sdk_connect_door_tests::door();
         let transport = UsbTransport::new();
         let serial = "a7-no-such-device-stale-forward";
         transport

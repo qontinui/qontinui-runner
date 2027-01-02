@@ -7,9 +7,10 @@
 //! Port forwarding: `establish_forward` uses `adb_client`'s `forward()` API
 //! (sends `host:forward:<local>;<remote>`). Because the library's `forward()`
 //! discards the response body, callers must pre-allocate the local port via
-//! `pick_free_local_port` rather than passing `tcp:0`. Per-forward and
-//! per-reverse teardown use `forward_remove` / `reverse_remove` (added
-//! upstream in adb_client 3.2.1 — cocool97/adb_client#192 and #195).
+//! `pick_free_local_port` rather than passing `tcp:0`. Per-forward teardown
+//! uses `forward_remove` (added upstream in adb_client 3.2.1 —
+//! cocool97/adb_client#192). Nothing here opens an `adb reverse`:
+//! `reverse_remove` only takes away one that an earlier runner left.
 
 use std::collections::BTreeSet;
 use std::io::Cursor;
@@ -343,9 +344,14 @@ pub(crate) fn parse_devices_l_text(text: &str) -> Vec<AdbDeviceInfo> {
 /// One adb host-protocol request (`<4 hex length><request>`), answered `OKAY`
 /// then `<4 hex length><payload>`. Bounded: 2 s connect, 2 s per read/write.
 fn raw_host_query(addr: SocketAddrV4, request: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
+    let mut stream = raw_host_connect(addr)?;
+    raw_host_request(&mut stream, request)?;
+    raw_host_payload(&mut stream)
+}
+
+fn raw_host_connect(addr: SocketAddrV4) -> Result<std::net::TcpStream, String> {
     let timeout = std::time::Duration::from_secs(2);
-    let mut stream = std::net::TcpStream::connect_timeout(&addr.into(), timeout)
+    let stream = std::net::TcpStream::connect_timeout(&addr.into(), timeout)
         .map_err(|e| format!("connect: {e}"))?;
     stream
         .set_read_timeout(Some(timeout))
@@ -353,19 +359,37 @@ fn raw_host_query(addr: SocketAddrV4, request: &str) -> Result<String, String> {
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+/// Send one request and read the status that answers it.
+fn raw_host_request(stream: &mut std::net::TcpStream, request: &str) -> Result<(), String> {
+    use std::io::Write;
     stream
         .write_all(format!("{:04x}{request}", request.len()).as_bytes())
         .map_err(|e| format!("write: {e}"))?;
+    raw_host_status(stream)
+}
+
+/// Read one status. Anything but `OKAY` is an `Err` with the reason adb gives.
+fn raw_host_status(stream: &mut std::net::TcpStream) -> Result<(), String> {
+    use std::io::Read;
     let mut status = [0u8; 4];
     stream
         .read_exact(&mut status)
         .map_err(|e| format!("status: {e}"))?;
     if &status != b"OKAY" {
         return Err(format!(
-            "server answered {}",
-            String::from_utf8_lossy(&status)
+            "server answered {}: {}",
+            String::from_utf8_lossy(&status),
+            raw_host_payload(stream).unwrap_or_default()
         ));
     }
+    Ok(())
+}
+
+fn raw_host_payload(stream: &mut std::net::TcpStream) -> Result<String, String> {
+    use std::io::Read;
     let mut len = [0u8; 4];
     stream
         .read_exact(&mut len)
@@ -692,42 +716,25 @@ where
     forwarded
 }
 
-/// Remove a single adb reverse by its device-side ("remote") endpoint
-/// (`reverse:killforward:tcp:<device_port>`).
+/// Remove the adb reverse rule for `device_port` from a phone. `Ok(true)` when the
+/// phone removed one, `Ok(false)` when it had none.
 ///
-/// Available since `adb_client` 3.2.1 (cocool97/adb_client#195).
-pub async fn reverse_remove(serial: String, device_port: u16) -> Result<(), String> {
-    spawn_blocking_tracked(move || -> Result<(), String> {
-        let mut device = ADBServerDevice::new(serial, Some(default_server_addr()));
-        device
-            .reverse_remove(format!("tcp:{device_port}"))
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("task join failed: {e}"))?
-}
-
-/// Establish an `adb reverse tcp:<device_port> tcp:<host_port>` on the device.
-///
-/// This is the mirror of [`forward_tcp`]: it makes the *device* listen on
-/// `device_port` and tunnel those connections back to `host_port` on the
-/// machine running the runner. The qontinui-mobile app's data path dials the
-/// runner HTTP API (default 9876) at `localhost:<device_port>` on the phone;
-/// without this reverse the request fails with "Network request failed"
-/// because nothing on the USB-attached phone serves that port.
-///
-/// Argument order matches `adb_client`'s `reverse(remote, local)` and the ADB
-/// wire format `reverse:forward:<remote>;<local>`, where `remote` is the
-/// device-side listen port and `local` is the host-side target port.
-///
-/// Idempotent: re-running an identical reverse simply overwrites the existing
-/// rule in adb (it does not error), so this is safe to call on every scan tick.
-pub async fn reverse_tcp(serial: String, device_port: u16, host_port: u16) -> Result<(), String> {
-    spawn_blocking_tracked(move || -> Result<(), String> {
-        let mut device = ADBServerDevice::new(serial, Some(default_server_addr()));
-        device
-            .reverse(format!("tcp:{device_port}"), format!("tcp:{host_port}"))
-            .map_err(|e| e.to_string())
+/// Spoken here rather than through `adb_client`, whose `reverse_remove` returns
+/// after the first `OKAY`. That one only says the request reached the phone; the
+/// phone's own answer follows it (AOSP `adb.cpp`, `handle_forward_request`).
+pub async fn reverse_remove(serial: String, device_port: u16) -> Result<bool, String> {
+    spawn_blocking_tracked(move || -> Result<bool, String> {
+        let mut stream = raw_host_connect(default_server_addr())?;
+        raw_host_request(&mut stream, &format!("host:transport:{serial}"))?;
+        raw_host_request(
+            &mut stream,
+            &format!("reverse:killforward:tcp:{device_port}"),
+        )?;
+        match raw_host_status(&mut stream) {
+            Ok(()) => Ok(true),
+            Err(e) if e.contains(&format!("listener 'tcp:{device_port}' not found")) => Ok(false),
+            Err(e) => Err(e),
+        }
     })
     .await
     .map_err(|e| format!("task join failed: {e}"))?

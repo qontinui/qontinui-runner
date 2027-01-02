@@ -564,28 +564,54 @@ async fn a_configured_proxy_never_sees_a_forwarder_connect() {
 /// forward behind. Hold the [`door`] lock around it: the variable is global.
 pub(super) struct FakeAdb {
     _port: crate::test_env::EnvVarRestore,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeAdb {
     /// A server that answers `host:list-forward` with `list`, and `OKAY` to any
     /// other request.
     pub(super) async fn start(list: String) -> Self {
+        Self::serve(list, String::new(), "OKAY".to_string()).await
+    }
+
+    /// A server with one phone attached. The phone itself answers a `reverse:`
+    /// request with `phone_says`, after the server's own `OKAY` that it passed the
+    /// request on (AOSP `adb.cpp`, `handle_forward_request`).
+    pub(super) async fn start_with_phone(serial: &str, phone_says: String) -> Self {
+        let devices = format!(
+            "{serial}          device usb:1-1 product:p model:Phone device:d transport_id:1\n"
+        );
+        Self::serve(String::new(), devices, phone_says).await
+    }
+
+    /// Every request so far, oldest first.
+    pub(super) fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    async fn serve(list: String, devices: String, phone_says: String) -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let noted = requests.clone();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let list = list.clone();
+                let (list, devices) = (list.clone(), devices.clone());
+                let (phone_says, noted) = (phone_says.clone(), noted.clone());
                 tokio::spawn(async move {
                     let mut length = [0u8; 4];
                     while stream.read_exact(&mut length).await.is_ok() {
                         let length = std::str::from_utf8(&length).unwrap();
                         let mut request = vec![0u8; usize::from_str_radix(length, 16).unwrap()];
                         stream.read_exact(&mut request).await.unwrap();
-                        let reply = if request == b"host:list-forward" {
-                            format!("OKAY{:04x}{list}", list.len())
-                        } else {
-                            "OKAY".to_string()
+                        let request = String::from_utf8(request).unwrap();
+                        let reply = match request.as_str() {
+                            "host:list-forward" => format!("OKAY{:04x}{list}", list.len()),
+                            "host:devices-l" => format!("OKAY{:04x}{devices}", devices.len()),
+                            _ if request.starts_with("reverse:") => format!("OKAY{phone_says}"),
+                            _ => "OKAY".to_string(),
                         };
+                        noted.lock().unwrap().push(request);
                         stream.write_all(reply.as_bytes()).await.unwrap();
                     }
                 });
@@ -593,7 +619,10 @@ impl FakeAdb {
         });
         let restore = crate::test_env::EnvVarRestore::capture(&["ANDROID_ADB_SERVER_PORT"]);
         std::env::set_var("ANDROID_ADB_SERVER_PORT", port.to_string());
-        Self { _port: restore }
+        Self {
+            _port: restore,
+            requests,
+        }
     }
 }
 

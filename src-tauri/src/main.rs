@@ -497,7 +497,7 @@ mod zombie_sweep;
 /// pins:
 ///
 /// ```text
-///   SHUTDOWN_JOIN_BUDGET    3 s   bridges + ADB reverses + extraction executor
+///   SHUTDOWN_JOIN_BUDGET    3 s   bridges + ADB forwards + extraction executor
 /// + EXIT_DRAIN_BUDGET       8 s   drain: turn-flush + WIP refs + coord claims
 /// + TERMINAL_CLOSE_BUDGET   5 s   TerminalManager::close_all (O(terminals))
 /// + AI_KILL_BUDGET          4 s   orphaned-AI tree-kill loop (O(live agents))
@@ -524,7 +524,7 @@ mod shutdown_budget {
     // the force-exit watchdog from a backstop into a truncator, i.e. exactly
     // the pre-existing bug re-introduced.
 
-    /// Bridge manager `remove_all`, ADB forward/reverse release, and the
+    /// Bridge manager `remove_all`, ADB forward release, and the
     /// Python extraction-executor stop. Unchanged from the old
     /// `SHUTDOWN_JOIN_DEADLINE_MS`.
     const SHUTDOWN_JOIN_SECS: u64 = 3;
