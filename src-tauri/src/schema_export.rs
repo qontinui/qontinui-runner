@@ -401,7 +401,10 @@ pub fn export_all_schemas() -> Value {
     add!("ProcessConfig", qpm::ProcessConfig);
     add!("ProcessStatus", qpm::ProcessStatus);
 
-    // ── qontinui-types: projects (Projects dashboard) ──
+    // ── qontinui-types: projects ──
+    // The runner uses only `SavedProject`. `ProjectSnapshot` and the types
+    // below it were the removed Projects page's; they stay exported because
+    // the shared crate still declares them for its other consumers.
     add!("SavedProject", qprj::SavedProject);
     add!("ProjectSnapshot", qprj::ProjectSnapshot);
     add!("ProcessStatusLite", qprj::ProcessStatusLite);
