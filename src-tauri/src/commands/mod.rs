@@ -135,7 +135,6 @@ pub mod compartments; // Workstream C: scoped wrappers around Arc<AppState> for 
 pub mod config;
 pub mod container_settings;
 pub mod context;
-pub mod coord_mode; // get_coord_mode — the connected/isolated coord mode the frontend CoordModeContext reads
 pub mod coord_sync_settings; // Coord session sync consent toggle (plan 2026-07-09 session-history coord sync)
 pub mod cost_budget_settings; // get/save settings.cost_budget (per-run AI cost cap)
 pub mod cost_dashboard; // Cost dashboard with cache efficiency and phase breakdowns

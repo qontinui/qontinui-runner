@@ -16,12 +16,3 @@ export {
   type AiMessageDisplayProps,
 } from "./AiMessageDisplay";
 export { StreamingMessageView, type StreamingMessageViewProps } from "./StreamingMessageView";
-export {
-  CoordConnectionRequired,
-  coordDisabledCopy,
-  runCoordDisabledAction,
-  type CoordDisabledReason,
-  type CoordDisabledCopy,
-  type CoordDisabledCopyOptions,
-  type CoordConnectionRequiredProps,
-} from "./CoordConnectionRequired";

@@ -3637,7 +3637,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             process_capture::commands::stop_all_managed_processes,
             process_capture::commands::stop_managed_process,
             prompt_library::list_prompt_templates,
-            commands::coord_mode::get_coord_mode,
             commands::deconflict::list_overlapping_intents,
             commands::deconflict::resolve_escalation,
             commands::knowledge::search_knowledge,

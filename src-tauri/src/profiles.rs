@@ -2137,13 +2137,8 @@ pub const COORD_BASE_ENV_KEYS: &[&str] = &[
 /// The connected-vs-isolated rule itself, as a PURE fn over one
 /// [`coord_base_policy`] reading.
 ///
-/// Split out so [`connected_coord_base`] and [`coord_mode`] cannot drift, and
-/// so neither has to read `settings.json` twice. That second read is not
-/// hypothetical: [`coord_base_policy`] re-reads the file on every call with no
-/// caching, and [`read_runner_tier`] returns [`TierRead::Unknown`] whenever it
-/// loses a race with another runner instance's atomic rewrite — so a
-/// two-call implementation could report `mode: "isolated"` alongside a
-/// `source` that says `tier_default`, from the same instant.
+/// Split out so [`connected_coord_base`] and [`connected_coord_base_from`]
+/// cannot drift.
 fn classify_connected(base: CoordBase, source: CoordBaseSource) -> Option<String> {
     match (base, source) {
         // Explicitly configured — env `COORD_HTTP_URL` or the profile's
@@ -2160,72 +2155,6 @@ fn classify_connected(base: CoordBase, source: CoordBaseSource) -> Option<String
         // and `Unset` (structurally unreachable — `coord_base_policy` never
         // yields it).
         _ => None,
-    }
-}
-
-/// The two modes a runner can be in, as the frontend sees them.
-///
-/// Serialized in `snake_case`, i.e. `"connected"` / `"isolated"` on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CoordConnectionMode {
-    /// A real coordinator is configured (or implied by the hosted tier): every
-    /// coord-backed surface is live.
-    Connected,
-    /// No coordinator: plan / task / review / worktree surfaces must render
-    /// DISABLED with an explicit reason, not broken or silently empty.
-    Isolated,
-}
-
-impl CoordConnectionMode {
-    /// Stable wire string, matching the serde representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CoordConnectionMode::Connected => "connected",
-            CoordConnectionMode::Isolated => "isolated",
-        }
-    }
-}
-
-/// The runner's coord mode plus the evidence behind it — the shape the
-/// frontend consumes (plan
-/// `2026-08-18-runner-embedded-pg-parity-and-coord-http-migration` §6.4).
-///
-/// `get_coord_http_base` cannot express this: it belongs to the always-yields-a-
-/// base String family, so an isolated runner gets back `http://localhost:9870`
-/// and the UI cannot tell "coord lives there" from "there is no coord". The UI
-/// requirement is to show the plan / task / review / worktree surfaces DISABLED
-/// with an explicit "connect a qontinui account to enable" reason, which needs a
-/// mode, not a string.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CoordModeReport {
-    /// `connected` iff [`connected_coord_base`] would yield `Some`.
-    pub mode: CoordConnectionMode,
-    /// The connected base, `None` iff `mode == Isolated`. Deliberately NOT the
-    /// String family's answer: surfacing the dev-localhost guess (or a
-    /// prod base guessed off an unreadable `settings.json`) here would let a
-    /// caller dial exactly the endpoint the mode says not to.
-    pub base: Option<String>,
-    /// Which arm of the resolution chain decided it — [`CoordBaseSource::as_str`].
-    /// Present in BOTH modes, because it is what makes the isolated reason
-    /// actionable: `dev_localhost_fallback` means "no account configured",
-    /// while `unknown_tier_prod_default` means "settings.json is unreadable —
-    /// fix that file", which is a different message to show the operator.
-    pub source: String,
-}
-
-/// One reading of the runner's coord mode. Derived from CONFIGURATION ONLY, so
-/// it never flips on a network blip — see [`connected_coord_base`].
-pub fn coord_mode() -> CoordModeReport {
-    let (base, source) = coord_base_policy();
-    let base = classify_connected(base, source);
-    CoordModeReport {
-        mode: match base {
-            Some(_) => CoordConnectionMode::Connected,
-            None => CoordConnectionMode::Isolated,
-        },
-        base,
-        source: source.as_str().to_string(),
     }
 }
 
@@ -3090,139 +3019,6 @@ mod tests {
         std::env::set_var("QONTINUI_RUNNER_TOKEN", "   ");
         assert_eq!(read_runner_tier(), TierRead::Known(LOCAL_TIER.to_string()));
         assert_eq!(connected_coord_base(), None);
-    }
-
-    // ------------------------------------------------------------------
-    // coord_mode — the frontend-facing projection (plan §6.4). These pin the
-    // MAPPING, not the policy: the policy is already covered above, and what
-    // could silently rot here is the report drifting from
-    // `connected_coord_base` (a UI that renders "connected" while every
-    // Option-family call site no-ops is worse than one that renders nothing).
-    // ------------------------------------------------------------------
-
-    /// The shipped hosted configuration reports CONNECTED, carries the base,
-    /// and names the arm that decided it.
-    #[test]
-    fn coord_mode_hosted_tier_is_connected_with_a_base() {
-        let _amb = isolate_coord_env(Some(&format!(r#"{{"tier":"{QONTINUI_ACCOUNT_TIER}"}}"#)));
-        let got = coord_mode();
-        assert_eq!(
-            got,
-            CoordModeReport {
-                mode: CoordConnectionMode::Connected,
-                base: Some(PROD_COORD_BASE.to_string()),
-                source: "tier_default".to_string(),
-            }
-        );
-    }
-
-    /// A non-hosted runner with nothing configured reports ISOLATED — and
-    /// `base` is `None`, NOT the dev-localhost guess the String family would
-    /// have handed back. A UI that received that guess could dial exactly the
-    /// endpoint the mode just told it does not exist.
-    #[test]
-    fn coord_mode_isolated_carries_no_base_and_names_the_guess() {
-        let _amb = isolate_coord_env(Some(r#"{"tier":"local"}"#));
-        let got = coord_mode();
-        assert_eq!(got.mode, CoordConnectionMode::Isolated);
-        assert_eq!(got.base, None);
-        assert_eq!(got.source, "dev_localhost_fallback");
-        // The String family DOES have a base on this same input — which is why
-        // it cannot express this mode.
-        assert_eq!(
-            coord_base_with_source(),
-            (
-                DEV_LOCALHOST_COORD_BASE.to_string(),
-                CoordBaseSource::DevLocalhostFallback
-            )
-        );
-    }
-
-    /// An unreadable settings.json reports ISOLATED with the
-    /// `unknown_tier_prod_default` source, so the UI can say "fix
-    /// settings.json" rather than "connect an account" — a different, and
-    /// actionable, reason.
-    #[test]
-    fn coord_mode_unknown_tier_is_isolated_with_a_distinguishable_reason() {
-        let _amb = isolate_coord_env(Some("{not json"));
-        let got = coord_mode();
-        assert_eq!(got.mode, CoordConnectionMode::Isolated);
-        assert_eq!(got.base, None);
-        assert_eq!(
-            got.source, "unknown_tier_prod_default",
-            "the isolated reason must distinguish an unreadable settings.json              from a runner that simply has no account"
-        );
-    }
-
-    /// An explicit `COORD_HTTP_URL` reports CONNECTED with source `env`, on a
-    /// tier that would otherwise isolate.
-    #[test]
-    fn coord_mode_explicit_env_is_connected() {
-        let _amb = isolate_coord_env(Some(r#"{"tier":"local"}"#));
-        std::env::set_var("COORD_HTTP_URL", "https://explicit.example/");
-        let got = coord_mode();
-        assert_eq!(got.mode, CoordConnectionMode::Connected);
-        assert_eq!(got.base.as_deref(), Some("https://explicit.example"));
-        assert_eq!(got.source, "env");
-    }
-
-    /// The report must never disagree with the resolver every coord call site
-    /// actually uses. Both read the same policy, so this pins the projection
-    /// across every tier the policy distinguishes.
-    #[test]
-    fn coord_mode_agrees_with_connected_coord_base_on_every_tier() {
-        for settings in [
-            None,
-            Some(format!(r#"{{"tier":"{QONTINUI_ACCOUNT_TIER}"}}"#)),
-            Some(r#"{"tier":"local"}"#.to_string()),
-            Some(r#"{"tier":"local_provider"}"#.to_string()),
-            Some(r#"{"tier":"something_new"}"#.to_string()),
-            Some("{not json".to_string()),
-        ] {
-            let _amb = isolate_coord_env(settings.as_deref());
-            let expected = connected_coord_base();
-            let got = coord_mode();
-            assert_eq!(got.base, expected, "settings {settings:?}");
-            assert_eq!(
-                got.mode == CoordConnectionMode::Connected,
-                expected.is_some(),
-                "settings {settings:?}"
-            );
-        }
-    }
-
-    /// The wire strings the frontend switches on. A rename here silently
-    /// breaks a `mode === "connected"` check in TypeScript, which no Rust test
-    /// would otherwise catch.
-    #[test]
-    fn coord_mode_serializes_to_the_documented_wire_strings() {
-        let report = CoordModeReport {
-            mode: CoordConnectionMode::Isolated,
-            base: None,
-            source: "dev_localhost_fallback".to_string(),
-        };
-        assert_eq!(
-            serde_json::to_value(&report).unwrap(),
-            serde_json::json!({
-                "mode": "isolated",
-                "base": null,
-                "source": "dev_localhost_fallback",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(CoordConnectionMode::Connected).unwrap(),
-            serde_json::json!("connected")
-        );
-        // `as_str` and the serde representation must not drift apart.
-        for m in [
-            CoordConnectionMode::Connected,
-            CoordConnectionMode::Isolated,
-        ] {
-            assert_eq!(
-                serde_json::to_value(m).unwrap(),
-                serde_json::Value::String(m.as_str().to_string())
-            );
-        }
     }
 
     #[test]
