@@ -111,6 +111,7 @@ vite.config.ts
 
 # Icon source files (for packaging only, platform-specific)
 icons/source/
+design/sources/icons/source/
 
 # Development/diagnostic files
 python-bridge/diagnostics/
