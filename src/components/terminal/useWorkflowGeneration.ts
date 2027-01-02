@@ -10,6 +10,12 @@ import { buildPlanImplementationWorkflow } from "@/lib/workflow-builder/buildPla
 import type { CommandResponse } from "./types";
 import { invokeOperatorDoor } from "@/lib/operatorDoors";
 import { describeThrown } from "@/lib/utils";
+import {
+  loadLatestPlanOnce,
+  refreshLatestPlan,
+  useLatestPlan,
+  type PlanReadReport,
+} from "./latestPlan";
 import { usePersistedShowSidebar } from "./sessionSidebarPersistence";
 
 interface GenerateWorkflowResponse {
@@ -88,7 +94,7 @@ interface UseWorkflowGenerationResult {
   handleBuildPlanImplementationWorkflow: (planContent: string) => void;
   handleBuildPlanFromFile: () => void;
   handleBuildPlanImplementationFromFile: () => void;
-  loadPlanContent: () => Promise<{ filename: string | null; chars: number; error?: string }>;
+  loadPlanContent: () => Promise<PlanReadReport>;
   handleSelectTranscriptSession: (sessionId: string) => Promise<void>;
 }
 
@@ -131,66 +137,14 @@ export function useWorkflowGeneration({
     "transcript" | "workflow" | "analysis" | "findings" | "file-ownership" | null
   >(null);
 
-  // Plan content state
-  const [latestPlanContent, setLatestPlanContent] = useState("");
-  const [planFileName, setPlanFileName] = useState<string | null>(null);
-  const [isPlanLoading, setIsPlanLoading] = useState(false);
-
   // ── Plan content ───────────────────────────────────────────────────────────
 
-  /**
-   * Reload the workspace plan file, and REPORT what was found.
-   *
-   * Every failure here used to be swallowed: a backend error was caught and
-   * ignored, and a workspace with no PLAN*.md simply cleared the state. Both
-   * left `/plan-refresh` rendering success for a refresh that loaded nothing.
-   * The silent-catch is kept for the mount-time best-effort call (which has
-   * no one to report to); the return value is what the command surface reads.
-   */
-  const loadPlanContent = useCallback(async (): Promise<{
-    filename: string | null;
-    chars: number;
-    error?: string;
-  }> => {
-    setIsPlanLoading(true);
-    try {
-      const result = await invoke<CommandResponse>("get_latest_plan_content");
-      if (result.success && result.data) {
-        const d = result.data as { found: boolean; filename?: string; content?: string };
-        if (d.found && d.content && d.filename) {
-          setLatestPlanContent(d.content);
-          setPlanFileName(d.filename);
-          return { filename: d.filename, chars: d.content.length };
-        }
-        setLatestPlanContent("");
-        setPlanFileName(null);
-        return { filename: null, chars: 0 };
-      }
-      return { filename: null, chars: 0, error: result.message || "plan lookup failed" };
-    } catch (err) {
-      // Still silent for the caller that does not look (the mount effect).
-      return {
-        filename: null,
-        chars: 0,
-        error: describeThrown(err, "plan lookup failed"),
-      };
-    } finally {
-      setIsPlanLoading(false);
-    }
-  }, []);
-
-  // Load plan content once on mount (best-effort). Deferred into a
-  // microtask so the setState inside loadPlanContent doesn't fire
-  // synchronously from the effect body (react-hooks/set-state-in-effect).
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (!cancelled) void loadPlanContent();
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadPlanContent]);
+  const {
+    content: latestPlanContent,
+    fileName: planFileName,
+    loading: isPlanLoading,
+  } = useLatestPlan();
+  useEffect(() => loadLatestPlanOnce(), []);
 
   // ── Session selection ──────────────────────────────────────────────────────
 
@@ -485,7 +439,7 @@ export function useWorkflowGeneration({
     handleBuildPlanImplementationWorkflow,
     handleBuildPlanFromFile,
     handleBuildPlanImplementationFromFile,
-    loadPlanContent,
+    loadPlanContent: refreshLatestPlan,
     handleSelectTranscriptSession,
   };
 }

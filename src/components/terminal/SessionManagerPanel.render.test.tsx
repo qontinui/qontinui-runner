@@ -113,7 +113,6 @@ function managerOver(
     loading: false,
     accountUsage: [],
     launchCommands: {},
-    defaultLaunchCommand: null,
     query: {
       query: "",
       setQuery: noop,

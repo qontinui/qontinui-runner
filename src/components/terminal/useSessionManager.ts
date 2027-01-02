@@ -28,6 +28,7 @@ import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } fr
 import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import { describeThrown } from "@/lib/utils";
+import { loadClaudeAccountSettingsOnce, useClaudeAccountSettings } from "./claudeAccountSettings";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import type { TerminalTab } from "./useTerminalManager";
 import type { SessionState } from "./useZoneLayout";
@@ -438,8 +439,6 @@ export interface UseSessionManagerReturn {
   loading: boolean;
   accountUsage: AccountUsageInfo[];
   launchCommands: Record<string, string>;
-  /** Machine-global default AI launch command template (null = built-in default). */
-  defaultLaunchCommand: string | null;
 
   // Filter: the one query string (D5), persisted per window.
   /** The query, its parse, the filter result and every chip's count. */
@@ -684,12 +683,6 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     focusedTabId = null,
   } = params;
 
-  // Per-account launch commands (e.g. "clg" for gmail, "clh" for hotmail)
-  const [launchCommands, setLaunchCommands] = useState<Record<string, string>>({});
-
-  // Machine-global default AI launch command template (null = built-in default)
-  const [defaultLaunchCommand, setDefaultLaunchCommand] = useState<string | null>(null);
-
   // Filter/sort state (persisted across restarts)
   const STORAGE_PREFIX = "session-manager-";
   // The lens is persisted per WINDOW; "My groups" when nothing is stored.
@@ -736,38 +729,8 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // Merge config dirs from transcript sessions AND saved settings so the
   // launch menu shows accounts even when no sessions exist yet.
-  const [savedConfigDirs, setSavedConfigDirs] = useState<string[]>([]);
-  useEffect(() => {
-    (async () => {
-      try {
-        const result = await invoke<CommandResponse>("get_claude_config_dirs");
-        if (result.success && result.data) {
-          const data = result.data as { dirs: string[] };
-          if (data.dirs?.length) setSavedConfigDirs(data.dirs);
-        }
-      } catch {
-        // Silently fail
-      }
-      try {
-        const result = await invoke<CommandResponse>("get_claude_account_launch_commands");
-        if (result.success && result.data) {
-          const data = result.data as { commands: Record<string, string> };
-          if (data.commands) setLaunchCommands(data.commands);
-        }
-      } catch {
-        // Silently fail
-      }
-      try {
-        const result = await invoke<CommandResponse>("get_claude_default_launch_command");
-        if (result.success && result.data) {
-          const data = result.data as { command: string | null };
-          if (data.command) setDefaultLaunchCommand(data.command);
-        }
-      } catch {
-        // Silently fail
-      }
-    })();
-  }, []);
+  const { configDirs: savedConfigDirs, launchCommands } = useClaudeAccountSettings();
+  useEffect(() => loadClaudeAccountSettingsOnce(), []);
 
   const configDirs = useMemo(
     () => [...transcriptSessions.map((s) => s.config_dir), ...savedConfigDirs],
@@ -1447,7 +1410,6 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     loading: sessionsLoading || digestsLoading,
     accountUsage,
     launchCommands,
-    defaultLaunchCommand,
     query,
     queryUnknown,
     liveFacts,

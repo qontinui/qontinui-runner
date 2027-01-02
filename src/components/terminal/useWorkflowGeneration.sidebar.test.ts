@@ -12,7 +12,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("react", async () => {
   const { hooksHarness } = await import("@/lib/__test-helpers__/hooks-harness");
-  return hooksHarness.reactMock;
+  return {
+    ...hooksHarness.reactMock,
+    useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot(),
+  };
 });
 
 const store = vi.hoisted(() => new Map<string, unknown>());
