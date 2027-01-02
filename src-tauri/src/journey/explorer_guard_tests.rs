@@ -221,7 +221,7 @@ async fn a_slow_peek_before_the_click_never_overruns_the_time_budget() {
     assert_eq!(o.stopped_because, StopReason::BudgetTime);
     assert!(app.activations.is_empty());
     assert!(
-        started.elapsed() <= Duration::from_secs(5) + LONGEST_GRACE,
+        started.elapsed() <= Duration::from_secs(5) + CLOSING_WORK,
         "{:?}",
         started.elapsed()
     );
