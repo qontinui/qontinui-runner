@@ -1320,7 +1320,12 @@ fn usage_totals_request(payload: &JsonValue) -> Result<(Uuid, JsonValue), String
 /// `work_unit_not_found` with a recorded bootstrap, which
 /// `gate_registration_outcome` upserts and registers again). Two copies of one retry policy is the pair that drifts,
 /// so both call this.
-fn write_failure_outcome(status: StatusCode, message: String) -> PushOutcome {
+///
+/// The message is built here, status first, because [`classify_push_failure`]
+/// types a failure by its first word. What a caller wants to add goes into
+/// `detail`.
+fn write_failure_outcome(status: StatusCode, detail: &str) -> PushOutcome {
+    let message = format!("{status}: {detail}");
     match classify_coord_write_status(status.as_u16()) {
         CoordWriteClass::Permanent => PushOutcome::PermanentFailure(message),
         CoordWriteClass::Spoolable => PushOutcome::Transport(message),
@@ -3756,7 +3761,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             }
             let detail = resp.text().await.unwrap_or_default();
             // 4xx → Ack-drop; 5xx → transient. Shared classifier.
-            let outcome = write_failure_outcome(status, format!("{status}: {detail}"));
+            let outcome = write_failure_outcome(status, &detail);
             // The drain ACK-drops a permanent failure. For a re-key that leaves
             // the local record claiming an id coord never took, and every later
             // confirmation of it would read "already current".
@@ -3978,7 +3983,7 @@ async fn helper_task_outcome(rec: &OutboxRecord, resp: reqwest::Response) -> Pus
         // Transient 503 (ELB / deploy) — bounded-retry, don't drop the task.
         return PushOutcome::Transport(format!("{status}: {detail}"));
     }
-    write_failure_outcome(status, format!("{status}: {detail}"))
+    write_failure_outcome(status, &detail)
 }
 
 /// The close route answers 200 for every DECIDED outcome (plan
@@ -4016,7 +4021,7 @@ async fn operator_touch_close_outcome(rec: &OutboxRecord, resp: reqwest::Respons
         return PushOutcome::Acked;
     }
     let detail = resp.text().await.unwrap_or_default();
-    write_failure_outcome(status, format!("{status}: {detail}"))
+    write_failure_outcome(status, &detail)
 }
 
 /// Response handling for `finding_posted` POSTs.
@@ -4059,7 +4064,7 @@ async fn finding_outcome(rec: &OutboxRecord, resp: reqwest::Response) -> PushOut
         return PushOutcome::Acked;
     }
     let detail = resp.text().await.unwrap_or_default();
-    write_failure_outcome(status, format!("{status}: {detail}"))
+    write_failure_outcome(status, &detail)
 }
 
 /// Push one `agent_notification` row to `POST /coord/agent-notifications`.
@@ -4183,7 +4188,7 @@ fn agent_notification_failure(
             "coord_sync: coord refused an agent notification; the action it reports already happened, so this line is its only remaining trace"
         );
     }
-    write_failure_outcome(status, format!("{status}: {detail}"))
+    write_failure_outcome(status, &detail)
 }
 
 /// The work-unit slug a `gate_registration` payload names, validated as a
@@ -4338,7 +4343,7 @@ async fn gate_registration_outcome(
     if status == StatusCode::NOT_FOUND && detail.contains("work_unit_not_found") {
         return bootstrap_then_register(inner, rec, scope).await;
     }
-    write_failure_outcome(status, format!("{status}: {detail}"))
+    write_failure_outcome(status, &detail)
 }
 
 /// Log the `gate_id` a successful register-gate returned. Best-effort: an
@@ -4401,7 +4406,7 @@ async fn bootstrap_then_register(
                 let detail = resp.text().await.unwrap_or_default();
                 return write_failure_outcome(
                     status,
-                    format!("work-unit bootstrap upsert: {status}: {detail}"),
+                    &format!("work-unit bootstrap upsert: {detail}"),
                 );
             }
             drain_body(resp).await;
@@ -4412,7 +4417,7 @@ async fn bootstrap_then_register(
                 "coord_sync: bootstrapped the missing work unit for a replayed closeout gate"
             );
         }
-        Err(e) => return PushOutcome::Transport(format!("work-unit bootstrap upsert failed: {e}")),
+        Err(e) => return PushOutcome::Transport(transport_error(&e)),
     }
 
     // Register once more. A failure here leaves the row unacked, and the next
@@ -4430,12 +4435,9 @@ async fn bootstrap_then_register(
                 return PushOutcome::Acked;
             }
             let detail = resp.text().await.unwrap_or_default();
-            write_failure_outcome(
-                status,
-                format!("register-gate after bootstrap: {status}: {detail}"),
-            )
+            write_failure_outcome(status, &format!("register-gate after bootstrap: {detail}"))
         }
-        Err(e) => PushOutcome::Transport(format!("register-gate after bootstrap: {e}")),
+        Err(e) => PushOutcome::Transport(transport_error(&e)),
     }
 }
 
@@ -13367,6 +13369,107 @@ mod drain_tests {
         // Upsert (probe body, 200) then the re-register (fixed 404).
         let _ = push_record(&coord.inner, &rec("gate_registration", payload)).await;
         probe.assert_all_drained().await;
+    }
+
+    /// What the fake coord does with one request of the bootstrap recovery.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Status(u16),
+        /// Hold the connection past the client's timeout.
+        Never,
+    }
+
+    async fn give(answer: Answer) -> (axum::http::StatusCode, &'static str) {
+        match answer {
+            Answer::Status(s) => (
+                axum::http::StatusCode::from_u16(s).unwrap(),
+                r#"{"error":"refused"}"#,
+            ),
+            Answer::Never => std::future::pending().await,
+        }
+    }
+
+    /// Push a closeout gate whose work unit coord does not know: the first
+    /// registration answers 404 `work_unit_not_found`, then the upsert and the
+    /// second registration answer as told.
+    async fn push_gate_over_a_missing_unit(upsert: Answer, second: Answer) -> PushOutcome {
+        use axum::routing::post;
+        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route("/coord/work-units/upsert", post(move || give(upsert)))
+            .route(
+                "/coord/work-units/wu-drain/register-gate",
+                post(move || {
+                    let first = registrations.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            let body = r#"{"error":"work_unit_not_found"}"#;
+                            (axum::http::StatusCode::NOT_FOUND, body)
+                        } else {
+                            give(second).await
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (coord, _dir) = coord_at(&base);
+        let payload = json!({
+            "work_unit_slug": "wu-drain",
+            "predicate": {"kind": "manual"},
+            "work_unit_upsert": {"title": "t"},
+        });
+        push_record(&coord.inner, &rec("gate_registration", payload)).await
+    }
+
+    /// The `(kind, status)` `/health` `sessionOutbox.lastFailure` reports for a
+    /// failed push, whether the row is retried, and the message itself.
+    fn failure_of(outcome: PushOutcome) -> ((&'static str, Option<u16>), bool, String) {
+        match outcome {
+            PushOutcome::Transport(m) => (classify_push_failure(&m, false), true, m),
+            PushOutcome::PermanentFailure(m) => (classify_push_failure(&m, true), false, m),
+            other => panic!("expected a failed push, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_bootstrap_write_keeps_its_status() {
+        let _amb = crate::test_env::isolated_ambient();
+        let ok = Answer::Status(200);
+        let mut wrong = Vec::new();
+        for (status, kind, retried) in [(503, "server_error", true), (422, "rejected", false)] {
+            let refused = Answer::Status(status);
+            for (upsert, second, step) in [
+                (refused, ok, "work-unit bootstrap upsert"),
+                (ok, refused, "register-gate after bootstrap"),
+            ] {
+                let (got, was_retried, msg) =
+                    failure_of(push_gate_over_a_missing_unit(upsert, second).await);
+                assert_eq!(was_retried, retried, "{msg}");
+                assert!(msg.contains(step), "the message names the write: {msg}");
+                if got != (kind, Some(status)) {
+                    wrong.push(format!("{step} {status} read as {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bootstrap_write_that_times_out_reads_as_a_timeout() {
+        let _amb = crate::test_env::isolated_ambient();
+        let (upsert, second) = tokio::join!(
+            push_gate_over_a_missing_unit(Answer::Never, Answer::Never),
+            push_gate_over_a_missing_unit(Answer::Status(200), Answer::Never),
+        );
+        for outcome in [upsert, second] {
+            let (got, retried, msg) = failure_of(outcome);
+            assert!(retried, "{msg}");
+            assert_eq!(got, ("timeout", None), "{msg}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

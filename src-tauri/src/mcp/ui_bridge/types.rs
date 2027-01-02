@@ -921,8 +921,8 @@ pub fn next_action_for(code: &UiBridgeErrorCode) -> NextAction {
 /// handler chose, character for character. The two `UB-*` rows are ui-bridge's
 /// canonical vocabulary (`codes.json`), which the shared design runtime throws
 /// as-is; they are read back as the variant they name (`ACTION_TIMEOUT`,
-/// `ACTION_REJECTED`). They and `NO_BASELINE` (below) are the rows whose name
-/// and serialization differ.
+/// `ACTION_REJECTED`). They, `NO_BASELINE` and `VALIDATION_ERROR` (below) are
+/// the rows whose name and serialization differ.
 ///
 /// The design rows (`INVALID_REQUEST` .. `UB-ACTION-REJECTED`) are the failure
 /// codes ui-bridge's shared design and quality runtime assigns
@@ -930,6 +930,8 @@ pub fn next_action_for(code: &UiBridgeErrorCode) -> NextAction {
 /// as the response's `code` field. `NO_BASELINE` is the code both SDK
 /// transports answer a baseline diff with no saved baseline; it reads back as
 /// `INVALID_STATE`, a precondition the caller fixes, not a runner defect.
+/// `VALIDATION_ERROR` is ui-bridge's code for a refused request value, which
+/// `wait_for_route_change` answers too; it reads back as `INVALID_REQUEST`.
 const TYPED_FRONTEND_CODES: &[(&str, UiBridgeErrorCode)] = &[
     ("SEND_KEYS_INVALID", UiBridgeErrorCode::SendKeysInvalid),
     ("WRITE_TEXT_INVALID", UiBridgeErrorCode::WriteTextInvalid),
@@ -952,6 +954,7 @@ const TYPED_FRONTEND_CODES: &[(&str, UiBridgeErrorCode)] = &[
     ("UB-ACTION-TIMEOUT", UiBridgeErrorCode::ActionTimeout),
     ("UB-ACTION-REJECTED", UiBridgeErrorCode::ActionRejected),
     ("NO_BASELINE", UiBridgeErrorCode::InvalidState),
+    ("VALIDATION_ERROR", UiBridgeErrorCode::InvalidRequest),
 ];
 
 /// Look a handler's code up BY NAME — the STRUCTURED channel.
@@ -1488,6 +1491,14 @@ mod design_runtime_code_tests {
         let (status, code, recovery) = answer("NO_BASELINE");
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(code, "INVALID_STATE");
+        assert_eq!(recovery, Some(NextAction::new(NextActionKind::FixRequest)));
+    }
+
+    #[test]
+    fn validation_error_is_a_400_fix_the_request() {
+        let (status, code, recovery) = answer("VALIDATION_ERROR");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "INVALID_REQUEST");
         assert_eq!(recovery, Some(NextAction::new(NextActionKind::FixRequest)));
     }
 

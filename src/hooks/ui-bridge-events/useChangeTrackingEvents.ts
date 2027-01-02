@@ -46,6 +46,10 @@ export function setPendingTauriEventNames(names: string[]): void {
   }
 }
 
+/** How `wait_for_route_change` compares `toRoute` with a new route. */
+const ROUTE_MATCH_MODES = ["exact", "prefix", "regex"] as const;
+type RouteMatchMode = (typeof ROUTE_MATCH_MODES)[number];
+
 /**
  * Handles: save_bookmark, get_bookmark, delete_bookmark, list_bookmarks,
  *          diff_from_bookmark, execute_with_diff, execute_batch_with_diff, wait_for_change, categorize_last_diff,
@@ -174,10 +178,23 @@ export function useChangeTrackingEvents(
           const p = (payload.params ?? payload.body ?? {}) as {
             fromRoute?: string;
             toRoute?: string;
-            matchMode?: "exact" | "prefix" | "regex";
+            matchMode?: RouteMatchMode;
             timeoutMs?: number;
           };
           const matchMode = p.matchMode ?? "exact";
+          // The request body is untyped on the wire. An unknown mode would leave
+          // `toRoute` without a matcher, and any route change would end the wait.
+          if (!ROUTE_MATCH_MODES.includes(matchMode)) {
+            await sendResponse({
+              requestId,
+              type,
+              success: false,
+              error: `Unknown matchMode: ${JSON.stringify(matchMode)}. Use one of: ${ROUTE_MATCH_MODES.join(", ")}`,
+              code: "VALIDATION_ERROR",
+              timestamp: Date.now(),
+            });
+            return true;
+          }
           const timeoutMs = Math.min(
             Math.max(typeof p.timeoutMs === "number" ? p.timeoutMs : 5000, 100),
             60_000,
@@ -201,6 +218,7 @@ export function useChangeTrackingEvents(
                   type,
                   success: false,
                   error: `Invalid regex toRoute: ${describeThrown(err, "unknown error")}`,
+                  code: "VALIDATION_ERROR",
                   timestamp: Date.now(),
                 });
                 return true;
