@@ -5193,10 +5193,9 @@ impl SessionLifecycleStore {
                 {
                     rec.confirmed_at.get_or_insert(now);
                     // Confirmation is what makes an open record a run.
-                    if rec.run.prove(now) || !rec.run.ended {
+                    rec.run.prove(now);
+                    if !begin_next_interval(rec, now, process_boot_ms(), &self.run_counter) {
                         begin_run_if_due(rec, &self.run_counter);
-                    } else {
-                        begin_next_interval(rec, now, process_boot_ms(), &self.run_counter);
                     }
                     let began = claim_start(rec, false);
                     (rec.clone(), began)

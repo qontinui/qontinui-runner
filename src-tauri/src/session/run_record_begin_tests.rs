@@ -269,12 +269,13 @@ fn a_confirmation_after_a_boot_begins_the_next_run() {
     for (row, before) in [(left_open(), vec![("end", 1)]), (unproven_row, Vec::new())] {
         let r = registry(&[row]);
         r.store.mark_restore_pending(SID, true);
-        r.store.confirm_session(SID);
-        r.store.clear_restore_pending(SID);
-        r.store.confirm_session(SID);
         let mut expected = before;
         expected.push(("start", 2));
-        assert_eq!(r.events(), run(&expected));
+        r.store.confirm_session(SID);
+        assert_eq!(r.events(), run(&expected), "the confirmation begins it");
+        r.store.clear_restore_pending(SID);
+        r.store.confirm_session(SID);
+        assert_eq!(r.events(), run(&expected), "and only once");
         assert_eq!(r.facts_of_run_2()["spawn_origin"], "boot_resume");
     }
 }
