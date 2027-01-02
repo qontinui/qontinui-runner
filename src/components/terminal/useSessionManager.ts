@@ -540,6 +540,8 @@ export interface UseSessionManagerReturn {
    * none: one session has one id on every page and in every window.
    */
   needsInputIds: readonly string[];
+  /** Those of `needsInputIds` whose process the live registry places in this runner. */
+  needsInputInRunner: readonly string[];
   /**
    * The reads `needsInputCount` rests on have answered in full: the transcript
    * listing and the live registry (a message digest never decides `Needs you`).
@@ -1230,6 +1232,10 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
         .map((s) => claudeIdOf(s) ?? s.sessionId),
     [allSessions, claudeIdOf],
   );
+  const needsInputInRunner = useMemo(
+    () => needsInputIds.filter((id) => liveRegistry.bySessionId.get(id)?.runnerManaged),
+    [needsInputIds, liveRegistry],
+  );
   const needsInputKnown = transcriptsLoaded && liveRegistry.read === "ok";
 
   const unidentifiedCount = useMemo(
@@ -1490,6 +1496,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     noOutputCount,
     needsInputCount,
     needsInputIds,
+    needsInputInRunner,
     needsInputKnown,
     unidentifiedCount,
     // Session-model counts for the StatusStrip (excludes PTY-only tabs).

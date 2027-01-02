@@ -277,7 +277,21 @@ describe("useSessionManager → sessionStatusModel wiring", () => {
     // By its Claude id, also where the row comes from a tab: another page or
     // window shows the same session under that id.
     expect(get().needsInputIds).toEqual(["s-1"]);
+    expect(get().needsInputInRunner).toEqual(["s-1"]);
     expect(get().needsInputKnown).toBe(true);
+  });
+
+  it("tells a waiting session of this runner from one that runs outside it", async () => {
+    serve({
+      registry: [
+        { sessionId: "s-in", pid: 7, status: "waiting", runnerManaged: true },
+        { sessionId: "s-out", pid: 8, status: "waiting", runnerManaged: false },
+      ],
+      externalPids: [],
+    });
+    const get = await mount([transcript("s-in"), transcript("s-out")]);
+    expect([...get().needsInputIds].sort()).toEqual(["s-in", "s-out"]);
+    expect(get().needsInputInRunner).toEqual(["s-in"]);
   });
 
   it("knows who needs the operator without waiting for a digest", async () => {

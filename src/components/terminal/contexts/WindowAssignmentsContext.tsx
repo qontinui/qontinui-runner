@@ -72,6 +72,9 @@ interface SessionAssignmentChanged {
   to: string;
 }
 
+/** How long after a failed read of the registry it is read again. */
+const REGISTRY_RETRY_MS = 15_000;
+
 interface WindowAssignmentsSnapshot {
   session_owner?: SessionOwnerMap;
   windows?: Record<string, WindowRecordLite>;
@@ -157,12 +160,14 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
 
   useEffect(() => {
     let mounted = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
 
     // Recompute the window registry from the Rust snapshot and refresh both the
     // in-context state and the synchronous localStorage mirror. Called on mount
     // and whenever a window opens/closes (those events carry no full registry).
-    const refresh = () =>
-      invoke<WindowAssignmentsSnapshot>("get_window_assignments")
+    const refresh = () => {
+      clearTimeout(retry);
+      return invoke<WindowAssignmentsSnapshot>("get_window_assignments")
         .then((snap) => {
           if (!mounted) return;
           if (snap?.session_owner) setAssignments(snap.session_owner);
@@ -172,8 +177,10 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
           setPageBindings(bindings); // sync the localStorage mirror to Rust truth
         })
         .catch(() => {
-          // Command unavailable (older backend) — stay single-window safe.
+          // Single-window safe meanwhile; `windowLabels` stays what was last read.
+          if (mounted) retry = setTimeout(() => void refresh(), REGISTRY_RETRY_MS);
         });
+    };
 
     void refresh();
 
@@ -206,6 +213,7 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
 
     return () => {
       mounted = false;
+      clearTimeout(retry);
       unlistenAssign.then((un) => un()).catch(() => {});
       unlistenOpened.then((un) => un()).catch(() => {});
       unlistenClosed.then((un) => un()).catch(() => {});

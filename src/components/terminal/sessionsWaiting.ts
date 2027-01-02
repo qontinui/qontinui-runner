@@ -12,9 +12,15 @@ import type { SessionState } from "./useZoneLayout";
  * once.
  */
 export interface SessionsWaiting {
-  /** Claude session id, or the tab id of a terminal that has none. */
+  /** The Claude sessions that wait, by session id. */
   ids: readonly string[];
-  /** Everything behind `ids` has answered: an id missing from it is not waiting. */
+  /** Those of `ids` whose process runs in this runner, so in one of its tabs. */
+  inRunner: readonly string[];
+  /** Waiting tabs that carry no Claude session id (yet), by tab id. */
+  unnamedTabs: readonly string[];
+  /** The Claude session ids tabs carry, waiting or not. */
+  claimed: readonly string[];
+  /** Everything behind this has answered: what is missing from it is not waiting. */
   known: boolean;
 }
 
@@ -23,7 +29,11 @@ export interface PageSessionSlice {
   initialized: boolean;
   tabs: readonly { id: string; claudeSessionId?: string | null }[];
   sessionStates: Record<string, SessionState>;
-  sessionManager: { needsInputIds: readonly string[]; needsInputKnown: boolean };
+  sessionManager: {
+    needsInputIds: readonly string[];
+    needsInputInRunner: readonly string[];
+    needsInputKnown: boolean;
+  };
 }
 
 export interface PageSession {
@@ -38,18 +48,25 @@ export interface LiveTerminal {
   pageId: string;
 }
 
+type IdField = "ids" | "inRunner" | "unnamedTabs" | "claimed";
+
+const union = (shares: readonly (SessionsWaiting | undefined)[], field: IdField) =>
+  new Set(shares.flatMap((s) => s?.[field] ?? []));
+
 /** One page's share, its tabs' included. */
 function waitingOnPage(
   { pageId, session }: PageSession,
   liveTerminals: readonly LiveTerminal[] | null,
 ): SessionsWaiting {
-  if (!session) return { ids: [], known: false };
+  if (!session) return { ids: [], inRunner: [], unnamedTabs: [], claimed: [], known: false };
   const { tabs, sessionStates, sessionManager } = session;
-  const ids = [
+  const unnamed = new Set(tabs.filter((t) => !t.claudeSessionId).map((t) => t.id));
+  // The session manager names a session by its tab where it has no id.
+  const waiting = [
     ...sessionManager.needsInputIds,
     ...tabs
       .filter((t) => sessionStates[t.id] === "needs-input")
-      .map((t) => t.claudeSessionId ?? t.id),
+      .map((t) => t.claudeSessionId || t.id),
   ];
   // A page that was never opened has not picked up its terminals. It is known
   // all the same when the runner has none running that the page does not show.
@@ -57,7 +74,13 @@ function waitingOnPage(
   const complete =
     session.initialized ||
     (liveTerminals !== null && liveTerminals.every((t) => t.pageId !== pageId || shown.has(t.id)));
-  return { ids, known: complete && sessionManager.needsInputKnown };
+  return {
+    ids: waiting.filter((id) => !unnamed.has(id)),
+    inRunner: sessionManager.needsInputInRunner,
+    unnamedTabs: waiting.filter((id) => unnamed.has(id)),
+    claimed: tabs.flatMap((t) => t.claudeSessionId || []),
+    known: complete && sessionManager.needsInputKnown,
+  };
 }
 
 /**
@@ -70,7 +93,10 @@ export function waitingInWindow(
 ): SessionsWaiting {
   const shares = pages.map((p) => waitingOnPage(p, liveTerminals));
   return {
-    ids: [...new Set(shares.flatMap((s) => s.ids))].sort(),
+    ids: [...union(shares, "ids")].sort(),
+    inRunner: [...union(shares, "inRunner")].sort(),
+    unnamedTabs: [...union(shares, "unnamedTabs")].sort(),
+    claimed: [...union(shares, "claimed")].sort(),
     known: shares.every((s) => s.known),
   };
 }
@@ -79,10 +105,17 @@ export function waitingInWindow(
  * The one number for all windows. `null` is UNKNOWN: nothing was seen waiting,
  * but a page or window has not answered, so zero would claim more than was
  * observed. A session seen waiting is counted either way.
+ *
+ * A session typed into a plain shell is seen twice until its tab learns its id:
+ * as a waiting session no tab carries, and as a waiting tab with no id. So each
+ * such tab first stands for such a session, and only the rest are added.
  */
 export function countWaiting(shares: readonly (SessionsWaiting | undefined)[]): number | null {
-  const ids = new Set(shares.flatMap((s) => s?.ids ?? []));
-  return ids.size > 0 || shares.every((s) => s?.known) ? ids.size : null;
+  const claimed = union(shares, "claimed");
+  const unclaimed = [...union(shares, "inRunner")].filter((id) => !claimed.has(id)).length;
+  const count =
+    union(shares, "ids").size + Math.max(0, union(shares, "unnamedTabs").size - unclaimed);
+  return count > 0 || shares.every((s) => s?.known) ? count : null;
 }
 
 // ── Between windows ──────────────────────────────────────────────────────────
@@ -105,7 +138,7 @@ function send(event: string, payload: unknown): void {
 }
 
 export function reportWaiting(source: string, waiting: SessionsWaiting): void {
-  send(WAITING_EVENT, { source, ids: waiting.ids, known: waiting.known } satisfies WaitingReport);
+  send(WAITING_EVENT, { source, ...waiting } satisfies WaitingReport);
 }
 
 /**
@@ -120,7 +153,9 @@ export function listenWaiting(
   const unlisten: (() => void)[] = [];
   Promise.all([
     listen<WaitingReport>(WAITING_EVENT, ({ payload }) => {
-      if (!disposed) onReport(payload.source, { ids: payload.ids, known: payload.known });
+      if (disposed) return;
+      const { source, ...waiting } = payload;
+      onReport(source, waiting);
     }),
     listen(WAITING_REQUEST_EVENT, () => {
       if (!disposed) onRequest();

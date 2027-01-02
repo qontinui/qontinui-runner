@@ -47,6 +47,9 @@ export const bus = {
 
 export const windowLabel = { current: "main" };
 
+/** The labels of the windows that exist (`getAllWindows`). */
+export const openWindows = { current: ["main"] };
+
 /** Deliver `payload` to every listener of `event`, as a snapshot of the list. */
 export function dispatch(event: string, payload: unknown) {
   for (const cb of [...(listeners.get(event) ?? [])]) cb({ event, payload });
@@ -74,10 +77,12 @@ export function resetBus() {
   bus.release.length = 0;
   bus.deliverEmits = true;
   windowLabel.current = "main";
+  openWindows.current = ["main"];
 }
 
 export const tauriWindowModule = {
   getCurrentWindow: () => ({ label: windowLabel.current }),
+  getAllWindows: async () => openWindows.current.map((label) => ({ label })),
 };
 
 export const tauriEventModule = {
