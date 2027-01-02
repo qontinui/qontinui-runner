@@ -207,6 +207,13 @@ fn froze_text(runner: &str, count: Count, terminals: Option<usize>) -> (String, 
     (title, format!("{body} If the window is back, ignore this."))
 }
 
+/// How to end a runner that cannot be closed.
+const ENDING: &str = if cfg!(windows) {
+    "Ending Qontinui Runner in Task Manager"
+} else {
+    "Ending the Qontinui Runner process"
+};
+
 fn still_frozen_text(
     runner: &str,
     at: DateTime<Local>,
@@ -219,7 +226,7 @@ fn still_frozen_text(
         Some(n) => format!("your {n} terminal sessions"),
     };
     let body = format!(
-        "It may not come back. Ending Qontinui Runner in Task Manager and starting it again ends \
+        "It may not come back. {ENDING} and starting it again ends \
          {lost}. Claude conversations can be resumed, other programs cannot."
     );
     (title, body)
@@ -315,10 +322,12 @@ mod tests {
         assert_eq!(title, "Qontinui Runner still frozen since 14:32");
         assert_eq!(
             body,
-            "It may not come back. Ending Qontinui Runner in Task Manager and starting it again \
-             ends your 102 terminal sessions. Claude conversations can be resumed, other programs \
-             cannot."
+            format!(
+                "It may not come back. {ENDING} and starting it again ends your 102 terminal \
+                 sessions. Claude conversations can be resumed, other programs cannot."
+            )
         );
+        assert_eq!(body.contains("Task Manager"), cfg!(windows), "{body}");
         for (terminals, lost) in [
             (Some(1), "your terminal session"),
             (Some(0), "whatever is running in it"),

@@ -264,12 +264,10 @@ fn resolve_own_main_window() -> Option<isize> {
 
 // ── Non-Windows stub ────────────────────────────────────────────────────────
 //
-// There is no portable equivalent of an HWND, and the native-message-loop
-// liveness rung this cache exists to serve is Windows-only by construction
-// (`SendMessageTimeoutW`). On other platforms the already-shipped,
-// already-cross-platform arm remains: heartbeat staleness at 90 s
-// (`heartbeat.rs` → `ui_error.rs`). The stub keeps every call site
-// `cfg`-free — the detector simply gets `None` and stands down.
+// There is no portable equivalent of an HWND. Linux needs none: its probe puts
+// a job into the queue of the window thread (`window_thread`) and asks
+// [`main_window_exists`] for the rest. The stub keeps every call site
+// `cfg`-free.
 
 /// No-op on non-Windows: there is no HWND to cache.
 #[cfg(not(windows))]
@@ -284,6 +282,24 @@ pub fn invalidate_main_hwnd() {}
 #[cfg(not(windows))]
 pub fn main_hwnd() -> Option<isize> {
     None
+}
+
+/// Whether there is a main window that could be frozen. Never touches the event
+/// loop, so a detector may ask.
+pub fn main_window_exists() -> bool {
+    #[cfg(windows)]
+    {
+        main_hwnd().is_some()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::webview_recovery::main_window_exists()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        // No probe, so nothing may be concluded from a window.
+        false
+    }
 }
 
 #[cfg(test)]

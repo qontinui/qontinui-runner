@@ -122,7 +122,7 @@ impl From<crate::crash_dumps::RecentCrash> for HeartbeatRecentCrash {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HeartbeatUiThread {
     /// The verdict that fed `derived_status`. **Tri-state**: `null` = UNKNOWN
-    /// (nothing was established — non-Windows, no cached HWND yet, monitor
+    /// (nothing was established — macOS, no main window or no answer yet, monitor
     /// stopped), which is NOT the same claim as `false` ("a round trip came
     /// back"). See `ui_error::NativeUiLiveness::wedged`.
     wedged: Option<bool>,
@@ -133,8 +133,8 @@ pub(crate) struct HeartbeatUiThread {
     /// `app_runtime_starved` (additive, 2026-10-30) is the same staleness read
     /// while `app-rt` was starved — see `ui_error::apply_app_runtime_starvation`.
     reason: &'static str,
-    /// The Win32 `SendMessageTimeoutW` rung. `null` = could not ask
-    /// (non-Windows, or no main-window handle cached yet) — UNKNOWN, not fine.
+    /// The health monitor's probe of the window thread. `null` = could not ask
+    /// (macOS, or no main window or no answer yet) — UNKNOWN, not fine.
     probe_wedged: Option<bool>,
     /// The renderer is alive but the loop has stopped delivering events to it.
     /// Cross-platform, unlike `probe_wedged`.
@@ -434,7 +434,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
             // that is false: 349 `heartbeat_stale` verdicts, 42 recoveries and
             // 240 `UI recovery EXHAUSTED — terminally broken` in one day, with
             // ZERO `PostMessage` failures — the pong writers were starved by fd
-            // exhaustion (8,267 x `os error 24`) instead. Off Windows this
+            // exhaustion (8,267 x `os error 24`) instead. On macOS this
             // reads UNKNOWN and there is no second native detector; the ping
             // deliverability gate below is the cross-platform half.
             let native_ui = crate::ui_error::native_ui_liveness_now(&app_state.ui_bridge_last_pong);

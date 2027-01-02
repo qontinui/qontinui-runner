@@ -401,6 +401,7 @@ mod window_assignments;
 mod window_freeze_notice; // What the person is told when the window freezes
 mod window_manager;
 mod window_placement;
+mod window_thread; // Whether the window's thread answers, on Linux
 mod workflow;
 mod workflow_event_bus;
 mod workflow_generation;

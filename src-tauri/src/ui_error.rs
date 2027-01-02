@@ -1307,10 +1307,11 @@ pub fn ping_delivery_report_now() -> PingDeliveryReport {
 /// cannot transpose same-typed positional arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeUiInputs {
-    /// The Win32 `SendMessageTimeoutW` rung, read from
+    /// The health monitor's probe of the window thread (`SendMessageTimeoutW`
+    /// on Windows, a queued job on Linux), read from
     /// [`crate::health_monitor::ui_thread_wedged`] — a plain cached atomic,
     /// safe from an async handler. `None` = the probe cannot run here
-    /// (non-Windows, or no main-window HWND cached yet) and is UNKNOWN, never
+    /// (macOS, no main window, or no answer yet) and is UNKNOWN, never
     /// "fine". Use [`native_ui_probe_verdict`] to read it.
     pub probe_wedged: Option<bool>,
     /// This caller's OWN bounded window-getter round-trip timed out just now
@@ -1414,8 +1415,8 @@ pub struct NativeUiLiveness {
     /// input — and a genuine THREE-state answer, not a boolean.
     ///
     /// `None` = UNKNOWN: nobody established anything. That is the state of a
-    /// non-Windows build (no `SendMessageTimeoutW` to ask with), of a Windows
-    /// runner before its main-window handle is cached, and of a runner whose
+    /// macOS build (no probe), of a runner before its main window exists, and
+    /// of a runner whose
     /// health monitor is not running — none of which is evidence that the loop
     /// is fine. Collapsing it into `false` published `uiThread.wedged: false`
     /// on `/health`, the heartbeat and the relay: a positive "not wedged"
@@ -1484,9 +1485,9 @@ pub fn apply_app_runtime_starvation(
         return v;
     }
     // The hard cap, the ONE place it is applied to both arms: a hung native
-    // main thread can starve `app-rt` too (blocked sync window calls), and off
-    // Windows no Win32 probe would ever measure it — so starvation never hides
-    // a pong this old. The single exemption: a Win32 probe that answered
+    // main thread can starve `app-rt` too (blocked sync window calls), and
+    // without a probe (macOS) nothing would ever measure it — so starvation
+    // never hides a pong this old. The single exemption: a probe that answered
     // `Some(false)` measured the loop pumping, and an unmeasured stale pong
     // must not override that measurement, on either arm. Known hole: that
     // answer is a cached atom with no freshness bound, so a stalled probe-loop
@@ -1627,27 +1628,40 @@ pub fn classify_native_ui(i: NativeUiInputs) -> NativeUiLiveness {
     }
 }
 
-/// Read the Win32 rung without blocking: the cached
+/// Read the probe's rung without blocking: the cached
 /// [`crate::health_monitor::ui_thread_wedged`] atomic, gated on the probe
 /// being able to run at all.
 ///
 /// **Never** call `health_monitor::ui_thread_pumping()` from an async sink —
-/// it is a blocking `SendMessageTimeoutW` with a 3s ceiling, so an `async fn`
+/// it is a blocking round trip with a 3s ceiling, so an `async fn`
 /// calling it parks a tokio worker for 3s during exactly the hang it is
 /// reporting. That is the bug this phase removes from `/health`, not one to
 /// re-introduce. The 3-consecutive-sample escalation behind the atom also
 /// keeps a single long repaint from flapping the fleet's status.
 pub fn native_ui_probe_verdict() -> Option<bool> {
-    // No cached HWND means nothing to ask (non-Windows stub, server mode, or
-    // pre-window startup). UNKNOWN, not healthy.
-    crate::ui_thread_probe::main_hwnd()?;
-    // A stopped monitor never clears the atom either, so `false` from it would
-    // be a claim nobody made. UNKNOWN is the honest reading — same rule as the
-    // missing handle above.
-    if !crate::health_monitor::is_running() {
-        return None;
-    }
-    Some(crate::health_monitor::ui_thread_wedged())
+    let answered = !cfg!(target_os = "linux") || crate::window_thread::has_answered();
+    probe_verdict(
+        crate::ui_thread_probe::main_window_exists(),
+        answered,
+        crate::health_monitor::is_running(),
+        crate::health_monitor::ui_thread_wedged(),
+    )
+}
+
+/// The atom `wedged` is an answer only if somebody asked and was answered. Each
+/// of the three is UNKNOWN, not healthy, when it is missing:
+///
+/// * the window: nothing to ask about (macOS stub, server mode, startup);
+/// * a first answer of the window thread, on Linux. The atom starts as `false`,
+///   and that would pass for a loop that was measured pumping;
+/// * the monitor: a stopped one never clears the atom either.
+fn probe_verdict(
+    window_exists: bool,
+    answered: bool,
+    monitor_running: bool,
+    wedged: bool,
+) -> Option<bool> {
+    (window_exists && answered && monitor_running).then_some(wedged)
 }
 
 /// [`classify_native_ui`] against the live atomics and the wall clock, for the
@@ -1993,6 +2007,49 @@ mod tests {
             v.events_undelivered,
             "past the cap an unmeasured loop still fires"
         );
+    }
+
+    /// Above all the thread that has not answered yet: `Some(false)` would be
+    /// read as "pumping" and would lift the cap that the next test is about.
+    #[test]
+    fn the_probe_says_nothing_until_it_was_answered() {
+        for wedged in [false, true] {
+            assert_eq!(probe_verdict(true, true, true, wedged), Some(wedged));
+            assert_eq!(probe_verdict(true, false, true, wedged), None, "no answer");
+            assert_eq!(probe_verdict(false, true, true, wedged), None, "no window");
+            assert_eq!(probe_verdict(true, true, false, wedged), None, "no monitor");
+        }
+    }
+
+    /// The same over the whole chain, for the probe's three answers. Linux had
+    /// none until `window_thread`, so there a stale event pong past the cap read
+    /// as a wedge although the window thread answered.
+    #[test]
+    fn past_the_cap_the_probe_decides_what_a_starved_runtime_hides() {
+        let verdict = |probe_wedged| {
+            let now = 10_000_000;
+            let pong_age = UI_EVENT_DEAD_AFTER_MS * 3 + 1;
+            let v = classify_native_ui(NativeUiInputs {
+                probe_wedged,
+                window_getter_unresponsive: false,
+                last_pong: now - 1_000,
+                pong_age_ms: 1_000,
+                last_event_pong: now - pong_age,
+                event_pong_age_ms: pong_age,
+                ping: PingAsk {
+                    last_ok: now - 1_000,
+                    last_ok_age_ms: 1_000,
+                    first_unanswered: now - pong_age + 1,
+                    first_unanswered_age_ms: pong_age - 1,
+                },
+            });
+            assert!(v.events_undelivered, "precondition: {v:?}");
+            let v = apply_app_runtime_starvation(v, Some(true), None);
+            (v.wedged, v.reason)
+        };
+        assert_eq!(verdict(Some(false)), (Some(false), "pumping"));
+        assert_eq!(verdict(None), (Some(true), "events_undelivered"));
+        assert_eq!(verdict(Some(true)), (Some(true), "native_probe_wedged"));
     }
 
     /// A probe that measured the loop WEDGED past the cap keeps the rung.

@@ -434,11 +434,15 @@ fn probe_livez_blocking() -> bool {
 //
 // There is therefore no 90s floor under this on Windows: without this probe
 // the condition is not detected late, it is **never detected**.
+//
+// Linux asks the same question another way (`window_thread`): there is no
+// `WM_NULL`, so an empty job goes through the queue of the window thread.
 
 /// One observation of the native message loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiThreadSample {
-    /// The loop answered a `WM_NULL` round-trip inside the timeout.
+    /// The loop answered inside the timeout: a `WM_NULL` round-trip on Windows,
+    /// a queued job on Linux.
     pub pumping: bool,
     /// `IsHungAppWindow`'s independent verdict, sampled in the same tick as a
     /// free cross-check. Its threshold is OS-internal and untunable, which is
@@ -543,27 +547,62 @@ pub fn ui_thread_pumping() -> Option<UiThreadSample> {
     Some(sample)
 }
 
-/// Non-Windows stub — **a deliberate no-op, not an oversight.**
+/// Sample the window thread on Linux, or report UNKNOWN. Waits up to
+/// [`UI_THREAD_PROBE_TIMEOUT_MS`] for it, like the Windows arm.
 ///
-/// There is no portable equivalent of `SendMessageTimeoutW`: the probe asks a
-/// Win32 message loop a Win32 question. This matches the precedent already set
-/// by the 2026-08-01 `ProcessFailed` detector in `webview_recovery`, which is
-/// `#[cfg(windows)]` with a stub for the same reason.
+/// WebKitGTK runs the page in a process of its own, as WebView2 does. So a page
+/// can go on ponging over HTTP while this thread is blocked; and when the
+/// heartbeat goes stale, it does not say which of the two is stuck. Only this
+/// probe does.
 ///
-/// **What other platforms fall back to, stated so nobody has to guess:** the
-/// already-shipped, already-cross-platform heartbeat-staleness arm —
-/// `ui_error::ui_dead_now` at `UI_DEAD_AFTER_MS` (90s), consumed by
-/// `heartbeat.rs`, which calls `webview_recovery::trigger_ui_recovery` with
-/// `RecoveryReason::HeartbeatStale`. On macOS/Linux that arm really does cover
-/// this failure, because the webview's JS runs on the same blocked main
-/// thread, so a blocked loop stops the HTTP pong as well. The Windows-specific
-/// hole this probe fills is WebView2's out-of-process `fetch`, which keeps
-/// ponging while the host thread is dead. So off Windows the detection is
-/// **90s-latency, not absent**.
-#[cfg(not(windows))]
+/// `None`: no app handle yet (the monitor starts before the event loop), no
+/// answer yet, or no main window to speak of.
+#[cfg(target_os = "linux")]
+pub fn ui_thread_pumping() -> Option<UiThreadSample> {
+    let app = crate::tauri_app_handle::current()?;
+    let answer = crate::window_thread::ask(&app);
+    window_thread_sample(answer, crate::ui_thread_probe::main_window_exists())
+}
+
+/// What one answer of the window thread says about the main window. Without a
+/// window there is nothing that is frozen, whatever the thread does.
+#[cfg(target_os = "linux")]
+fn window_thread_sample(
+    answer: crate::window_thread::WindowThread,
+    window_exists: bool,
+) -> Option<UiThreadSample> {
+    use crate::window_thread::WindowThread;
+    let pumping = match answer {
+        _ if !window_exists => return None,
+        WindowThread::Answers => true,
+        WindowThread::Silent { .. } => false,
+        WindowThread::Unknown => return None,
+    };
+    Some(UiThreadSample {
+        pumping,
+        os_reports_hung: None,
+        last_error: 0,
+    })
+}
+
+/// Stub for platforms without a probe (macOS): always UNKNOWN.
+///
+/// What is left there is the heartbeat: `ui_error::ui_dead_now` after
+/// `UI_DEAD_AFTER_MS` (90s), from which `heartbeat.rs` starts
+/// `webview_recovery::trigger_ui_recovery` with `RecoveryReason::HeartbeatStale`.
+/// It watches the page, not this thread. Whether it notices a blocked thread
+/// under WKWebView has not been measured.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn ui_thread_pumping() -> Option<UiThreadSample> {
     None
 }
+
+/// What did not happen while the window thread was silent, for the texts.
+const UI_THREAD_UNANSWERED: &str = if cfg!(target_os = "linux") {
+    "no job from its queue ran"
+} else {
+    "no WM_NULL round-trip"
+};
 
 /// Whether the window's commands are being answered, given the one that has been
 /// running longest. The bound is the one of the window's own probe: before
@@ -1018,8 +1057,8 @@ impl WedgeDetector {
                         error!(
                             consecutive_failures,
                             unresponsive_for_secs = secs,
-                            "UI THREAD WEDGED: the native message loop has not answered a \
-                             WM_NULL round-trip for {secs}s. The window will not repaint and \
+                            "UI THREAD WEDGED: the native message loop is silent, \
+                             {UI_THREAD_UNANSWERED} for {secs}s. The window will not repaint and \
                              the X button does nothing, while /livez and /health keep \
                              answering 200 — this probe is the ONLY detector for that state. \
                              Not restarting: a process restart destroys in-flight sessions \
@@ -1192,9 +1231,8 @@ fn wedge_detail(kind: WedgeKind, unresponsive_for_secs: u64) -> String {
              from the first failed probe)"
         ),
         WedgeKind::UiThread => format!(
-            "native UI thread wedged — no WM_NULL round-trip for {unresponsive_for_secs}s \
-             (the HTTP surface, including /livez, was still answering; measured from the \
-             first failed probe)"
+            "native UI thread wedged — {UI_THREAD_UNANSWERED} for {unresponsive_for_secs}s \
+             (measured from the first failed probe)"
         ),
         WedgeKind::Commands => {
             let running = command_lane::started().and_then(|lanes| lanes.running());
@@ -2315,7 +2353,7 @@ pub fn start_health_monitor() {
             // evidence.
             wedge.observe_at(prober.probe(), probe_started);
 
-            // UNKNOWN (no cached HWND yet, non-Windows, a rejected
+            // UNKNOWN (no window yet, no answer yet, macOS, a rejected
             // handle) never accumulates toward an escalation — but it is
             // not simply skipped either. `observe_unknown_at` releases an
             // already-latched wedge, because a latch is only honest while
@@ -2330,7 +2368,7 @@ pub fn start_health_monitor() {
                         debug!(
                             os_reports_hung = ?sample.os_reports_hung,
                             last_error = sample.last_error,
-                            "UI-thread probe: no WM_NULL round-trip within \
+                            "UI-thread probe: {UI_THREAD_UNANSWERED} within \
                              {UI_THREAD_PROBE_TIMEOUT_MS}ms"
                         );
                     }
@@ -3462,6 +3500,36 @@ mod tests {
         }
     }
 
+    /// A missing window is UNKNOWN even if the thread is silent, and an answer
+    /// that is not known is never a hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_window_thread_is_a_failed_sample_only_with_a_window() {
+        use crate::window_thread::{WindowThread, ANSWER_LIMIT};
+        let silent = WindowThread::Silent {
+            question: 1,
+            lasting: ANSWER_LIMIT,
+        };
+        let pumping = |answer, window| window_thread_sample(answer, window).map(|s| s.pumping);
+        assert_eq!(pumping(silent, true), Some(false));
+        assert_eq!(pumping(WindowThread::Answers, true), Some(true));
+        assert_eq!(pumping(WindowThread::Unknown, true), None);
+        for answer in [silent, WindowThread::Answers, WindowThread::Unknown] {
+            assert_eq!(pumping(answer, false), None, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_incident_line_names_what_this_platform_asked() {
+        let detail = wedge_detail(WedgeKind::UiThread, 18);
+        assert_eq!(
+            detail.contains("WM_NULL"),
+            !cfg!(target_os = "linux"),
+            "{detail}"
+        );
+        assert!(detail.contains(" for 18s "), "{detail}");
+    }
+
     #[test]
     fn a_command_that_holds_the_command_thread_is_a_failed_sample() {
         let running_for = |running_ms| {
@@ -3659,7 +3727,7 @@ mod tests {
     #[test]
     fn unknown_never_escalates_and_never_manufactures_a_release() {
         // The other half of the contract: UNKNOWN must not accumulate toward
-        // an escalation (that is how a non-Windows build, UNKNOWN forever,
+        // an escalation (that is how a macOS build, UNKNOWN forever,
         // would otherwise declare a permanent hang), and on a rung that never
         // latched it must be silent.
         let mut d = WedgeDetector::new(WedgeKind::UiThread);

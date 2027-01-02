@@ -768,13 +768,14 @@ async fn ui_bridge_page_hard_refresh_handler_dispatch(
 //
 // So the door asks first, using the ONE probe that does not share fate with
 // the thing it measures: `health_monitor::ui_thread_pumping()`
-// (`SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)`), plus the latched
+// (`SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG)` on Windows, a queued job
+// on Linux), plus the latched
 // `ui_thread_wedged()` verdict the monitor already maintains.
 
 /// What the liveness gate concluded about the native event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventLoopVerdict {
-    /// A `WM_NULL` round-trip completed inside the probe's timeout.
+    /// The loop answered inside the probe's timeout.
     Pumping,
     /// Confirmed not pumping. `reason` discriminates how we know.
     Wedged(&'static str),
@@ -799,15 +800,13 @@ impl EventLoopVerdict {
     /// not observed* — and keeps the two cases distinguishable on the wire, so
     /// a caller is never told a maybe is a yes.
     ///
-    /// On **non-Windows**, UNKNOWN means something different: there is no
-    /// probe at all. `SendMessageTimeoutW` asks a Win32 question and
-    /// `ui_thread_pumping()` is a `None`-returning stub off Windows, so a
-    /// blanket refusal would break this route on every macOS and Linux build
-    /// for a condition it cannot even be in the same way — those platforms run
-    /// the webview on the same main thread, so a blocked loop stops the HTTP
-    /// pong too and the shipped 90 s `ui_stale` arm does cover it. Absence of
-    /// a detector is not evidence of a hang, so the pre-existing behaviour is
-    /// preserved there verbatim.
+    /// On **Linux** there is a probe too, and a silent window thread refuses
+    /// as [`EventLoopVerdict::Wedged`]. UNKNOWN there means that the thread has
+    /// not answered for the first time yet, that its event loop is ending, or
+    /// that a recovery is rebuilding the window. None of these is evidence of a
+    /// hang, and a runner must stay closable in all three. On **macOS** there
+    /// is no probe at all, and the absence of a detector is no evidence either.
+    /// So UNKNOWN passes on both, as it did before Linux had a probe.
     fn refusal(self) -> Option<(bool, &'static str)> {
         match self {
             EventLoopVerdict::Pumping => None,
@@ -836,8 +835,8 @@ impl EventLoopVerdict {
 /// monitor's own OS thread across `WEDGE_FAILURE_THRESHOLD` consecutive
 /// samples, so it is both cheaper and *better evidence* than a single fresh
 /// sample: it has already survived the noise floor. Only when it is clear do
-/// we pay for a live probe, and that probe (`SendMessageTimeoutW`, up to 3 s)
-/// goes to `spawn_blocking` under a ceiling: it is a synchronous Win32 round
+/// we pay for a live probe, and that probe (up to 3 s)
+/// goes to `spawn_blocking` under a ceiling: it is a synchronous round
 /// trip and must neither park an async worker nor await one without a bound.
 async fn event_loop_verdict() -> EventLoopVerdict {
     // The SAME guarded read the `derived_status` sinks use
@@ -852,9 +851,9 @@ async fn event_loop_verdict() -> EventLoopVerdict {
         return EventLoopVerdict::Wedged("wedge_detector_latched");
     }
 
-    // BOUNDED. `ui_thread_pumping` is a blocking `SendMessageTimeoutW` capped
+    // BOUNDED. `ui_thread_pumping` is a blocking round trip capped
     // at `UI_THREAD_PROBE_TIMEOUT_MS` (3 s), but "capped" is a property of the
-    // Win32 call, not of this `await`: a `spawn_blocking` join has no deadline
+    // probe, not of this `await`: a `spawn_blocking` join has no deadline
     // of its own, so a future regression in the probe (or a saturated blocking
     // pool that never starts the task) would park `close-request` with no
     // ceiling at all — on the one route an operator reaches for when the
@@ -864,7 +863,7 @@ async fn event_loop_verdict() -> EventLoopVerdict {
     match tokio::time::timeout(EVENT_LOOP_PROBE_CEILING, probe).await {
         Ok(Ok(Some(sample))) if sample.pumping => EventLoopVerdict::Pumping,
         Ok(Ok(Some(_))) => EventLoopVerdict::Wedged("probe_no_round_trip"),
-        Ok(Ok(None)) => EventLoopVerdict::Unknown("probe_unavailable"),
+        Ok(Ok(None)) => EventLoopVerdict::Unknown(NO_VERDICT),
         Ok(Err(e)) => {
             warn!("Event-loop liveness probe task failed: {e}");
             EventLoopVerdict::Unknown("probe_task_failed")
@@ -882,6 +881,13 @@ async fn event_loop_verdict() -> EventLoopVerdict {
         }
     }
 }
+
+/// Why the probe gave no verdict. Linux has one, which had no answer yet.
+const NO_VERDICT: &str = if cfg!(target_os = "linux") {
+    "window_thread_unknown"
+} else {
+    "probe_unavailable"
+};
 
 /// Ceiling on the whole `spawn_blocking` round-trip in [`event_loop_verdict`].
 ///
@@ -4650,7 +4656,7 @@ mod close_door_tests {
 
     use super::{
         force_close_header_present, parse_force_close_body, EventLoopVerdict,
-        EVENT_LOOP_PROBE_CEILING, FORCE_CLOSE_HEADER,
+        EVENT_LOOP_PROBE_CEILING, FORCE_CLOSE_HEADER, NO_VERDICT,
     };
 
     /// A pumping loop must not be refused. This is the arm that keeps the
@@ -4685,26 +4691,20 @@ mod close_door_tests {
     #[test]
     fn unknown_refuses_on_windows_but_does_not_claim_an_observation() {
         assert_eq!(
-            EventLoopVerdict::Unknown("probe_unavailable").refusal(),
+            EventLoopVerdict::Unknown(NO_VERDICT).refusal(),
             Some((false, "probe_unavailable")),
             "UNKNOWN must refuse, and must flag itself unconfirmed"
         );
     }
 
     /// **UNKNOWN passes off Windows**, and the asymmetry is not an oversight.
-    /// `SendMessageTimeoutW` asks a Win32 question; `ui_thread_pumping()` is a
-    /// `None`-returning stub elsewhere. Refusing on that `None` would break
-    /// this route on every macOS/Linux build for a condition those platforms
-    /// detect by another route entirely (the webview shares the main thread
-    /// there, so a blocked loop stops the HTTP pong and the shipped 90s
-    /// `ui_stale` arm fires). Absence of a detector is not evidence of a hang.
+    /// macOS has no probe. On Linux UNKNOWN is a thread that has not answered
+    /// yet, or a window that is being rebuilt; a thread that was asked and is
+    /// silent is a wedge and refuses there too (the test above).
     #[cfg(not(windows))]
     #[test]
-    fn unknown_passes_off_windows_where_no_probe_exists() {
-        assert_eq!(
-            EventLoopVerdict::Unknown("probe_unavailable").refusal(),
-            None
-        );
+    fn unknown_passes_off_windows() {
+        assert_eq!(EventLoopVerdict::Unknown(NO_VERDICT).refusal(), None);
     }
 
     /// The `spawn_blocking` join in [`event_loop_verdict`] must have a ceiling

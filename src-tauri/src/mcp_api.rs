@@ -2312,7 +2312,7 @@ async fn health(
     // rather than on the host's UI thread, so it keeps landing while the
     // window is frozen. `ui_dead` therefore reads `false` for the entire hang.
     // The native input carries three independent pieces of evidence — the
-    // health monitor's Win32 `WM_NULL` round-trip, this handler's own getter
+    // health monitor's probe of the window thread, this handler's own getter
     // timeout, and event-pong provenance — none of which route through the
     // pong stamp.
     // ONE snapshot of the ping atomics for all five keys below. They used to
@@ -2545,8 +2545,8 @@ async fn health(
         // `wedged: true` means the window is frozen and the X button does
         // nothing, while every other field on this response looks healthy —
         // that is the failure, not a contradiction. `reason` names which
-        // evidence decided; `probeWedged: null` is UNKNOWN (non-Windows, or no
-        // window handle cached yet), never "fine".
+        // evidence decided; `probeWedged: null` is UNKNOWN (macOS, no main
+        // window, or no answer yet), never "fine".
         "uiThread": {
             "wedged": native_ui.wedged,
             "reason": native_ui.reason,

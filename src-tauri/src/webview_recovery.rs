@@ -1209,6 +1209,15 @@ pub fn main_window_owed() -> bool {
     MAIN_WINDOW_OWED.is_owed()
 }
 
+/// True while there is a main window: one was built, and no rebuild owes it. Only
+/// atomics, and not `get_webview_window`: that takes a lock of Tauri which the
+/// window thread may hold while it is stuck, and the one who asks is the monitor
+/// that watches this thread.
+#[cfg(target_os = "linux")]
+pub fn main_window_exists() -> bool {
+    main_window_spec().is_some() && !main_window_owed()
+}
+
 /// What to do with an observed `RunEvent::ExitRequested`.
 ///
 /// # Why this is not just [`window_swap_in_progress`]
@@ -1733,6 +1742,35 @@ const fn exhaustion_notice_rearms(exhausted: bool, main_window_owed: bool) -> bo
     !exhausted && !main_window_owed
 }
 
+/// How busy the machine is, for the line that a recovery starts.
+fn machine_load() -> String {
+    // Of the whole machine, like the load: `available_parallelism` may be less.
+    let cores = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::new().with_cpu(sysinfo::CpuRefreshKind::new()),
+    )
+    .cpus()
+    .len();
+    machine_load_from(&crate::fleet::host_axes::collect(), cores)
+}
+
+/// What could not be read is `unknown`, never 0.
+fn machine_load_from(axes: &crate::fleet::host_axes::HostAxes, cores: usize) -> String {
+    let number = |n: Option<f64>| n.map_or_else(|| "unknown".to_string(), |n| format!("{n:.2}"));
+    let per_core = axes
+        .load
+        .filter(|_| cores > 0)
+        .map(|load| load.one / cores as f64);
+    let waiting = axes
+        .psi_cpu
+        .and_then(|psi| psi.some)
+        .map(|(avg10, _)| avg10);
+    format!(
+        "load per core (1 min): {}, CPU pressure (some, 10 s): {} %",
+        number(per_core),
+        number(waiting)
+    )
+}
+
 /// The body of [`trigger_ui_recovery`], which is its only caller.
 async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> RecoveryOutcome {
     // ── Hard gate 1: headless runners have no webview, ever. ──────────────
@@ -1852,6 +1890,8 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
         reason = reason.as_str(),
         attempt,
         action = ?action,
+        window_thread = %crate::window_thread::describe(),
+        machine = %machine_load(),
         "UI recovery starting"
     );
 
@@ -2841,12 +2881,15 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // The sweep reads only the window table (no `SendMessage`), memoizes what
     // it finds, and simply reports `None` if the new window is not visible
     // yet, in which case the next detector tick re-resolves.
+    //
+    // Windows only: elsewhere there is no handle, and its absence says nothing.
     match crate::ui_thread_probe::main_hwnd() {
         Some(hwnd) => info!("UI recovery: re-cached main-window HWND {hwnd:#x} after recreate"),
-        None => warn!(
+        None if cfg!(windows) => warn!(
             "UI recovery: could not re-resolve a main-window HWND after recreate — the \
              native-liveness probe will retry on its next tick"
         ),
+        None => {}
     }
     Ok(())
 }
@@ -4603,6 +4646,26 @@ mod tests {
         let heartbeat = include_str!("heartbeat.rs");
         assert_eq!(heartbeat.matches("heartbeat_wants_recovery(").count(), 1);
         assert!(heartbeat.contains("let recover = wants_recovery && "));
+    }
+
+    #[test]
+    fn the_start_line_says_how_busy_the_machine_is() {
+        use crate::fleet::host_axes::{linux_axes_from, HostAxes};
+        let axes = linux_axes_from(
+            Some("192.00 90.00 50.00 31/16803 2177659\n"),
+            None,
+            Some("some avg10=61.50 avg60=9.25 avg300=4.00 total=123\n"),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            machine_load_from(&axes, 128),
+            "load per core (1 min): 1.50, CPU pressure (some, 10 s): 61.50 %"
+        );
+        let nothing = "load per core (1 min): unknown, CPU pressure (some, 10 s): unknown %";
+        assert_eq!(machine_load_from(&HostAxes::default(), 128), nothing);
+        assert!(!machine_load_from(&axes, 0).contains("inf"));
     }
 
     /// The guard re-arms every quiet window, so without the owed term a window
