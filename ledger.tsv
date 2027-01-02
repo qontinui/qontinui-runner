@@ -17,3 +17,5 @@
 2027-01-01T23:07:11Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T01:48:52Z	drop	1	2026-12-31-sweep-unfinished-skips-sessions-a-runner-restart-killed-because-their-row-still-reads-open						gate=5f4fd67b-bbc5-4ddf-9e5f-0fd5dd574f0e
 2027-01-02T01:48:52Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T02:03:08Z	acquire	1	2026-12-29-terminal-panes-show-a-wrong-screen-and-the-page-repeats-its-work					e77e825038c49188cd14acfecfa75e6b4625c7f7	session=ab60e4b9-4012-4ea0-8c19-be24259166a2 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d422-6493-7200-9b5b-2e4816fcdcae/qontinui-runner
+2027-01-02T02:03:08Z	guard	1						needs_the_lane.sh_of_origin/main	
