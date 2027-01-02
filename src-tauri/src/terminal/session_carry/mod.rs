@@ -82,6 +82,9 @@ use tracing::{info, warn};
 
 use crate::terminal::graceful_exit::ProcIdentity;
 
+mod folder;
+#[cfg(test)]
+mod folder_tests;
 #[cfg(test)]
 mod meta_time_tests;
 mod newest;
@@ -537,6 +540,11 @@ fn copy_transcript_discovering(
 ///   Logged. (When the full ranking fails but such a copy exists, the verdict
 ///   is [`Newest::Other`] or [`Newest::Destination`] with `unranked` set.)
 ///
+/// Whatever was carried or kept is then the destination account's only copy of
+/// the session: `claude --resume` takes the one in the folder it runs in, not
+/// the newest, so every other copy there is first moved aside
+/// ([`folder::move_others_aside`]), and the carry fails when one cannot be.
+///
 /// A copy that is not the newest is never carried while the newest can be
 /// named, with one exception: when the root holding the newest copy
 /// ([`Newest::Other`]) is not valid UTF-8, the carry, which takes its roots as
@@ -555,14 +563,27 @@ fn copy_transcript_among(
 ) -> Result<TranscriptCopy, String> {
     // The id becomes a file name in every root's path below.
     require_session_uuid(claude_session_id)?;
-    let carry_from = |root: &str| {
-        carry_session(
+    let carry_copy = |root: &str, found: &Path| {
+        carry_found(
+            found,
             root,
             dst_config_dir,
             working_dir,
             claude_session_id,
             MainTranscript::LiveSourceWins,
+            rename_with_retry,
+            || {},
         )
+    };
+    // Without a ranking: the recorded folder's copy, else the source account's
+    // newest in another folder.
+    let carry_source = || {
+        let found = super::transcript::session_transcript_in(
+            Path::new(src_config_dir),
+            working_dir,
+            claude_session_id,
+        );
+        carry_copy(src_config_dir, &found)
     };
     match newest::rank(
         Path::new(src_config_dir),
@@ -571,7 +592,7 @@ fn copy_transcript_among(
         working_dir,
         claude_session_id,
     ) {
-        Newest::Source => carry_from(src_config_dir),
+        Newest::Source { path } => carry_copy(src_config_dir, &path),
         Newest::Unknown(reason) => {
             warn!(
                 session = %claude_session_id,
@@ -580,10 +601,16 @@ fn copy_transcript_among(
                 reason = %reason,
                 "session transcript carry: the newest copy across config roots is UNKNOWN — carrying from the migration's source"
             );
-            carry_from(src_config_dir)
+            carry_source()
         }
-        Newest::Destination { unranked } => {
-            let kept = newest::keep_destination(dst_config_dir, working_dir, claude_session_id)?;
+        Newest::Destination { path, unranked } => {
+            let kept = newest::keep_destination(
+                path,
+                dst_config_dir,
+                working_dir,
+                claude_session_id,
+                &mut rename_with_retry,
+            )?;
             warn!(
                 session = %claude_session_id,
                 src = %src_config_dir,
@@ -594,7 +621,11 @@ fn copy_transcript_among(
             );
             Ok(kept)
         }
-        Newest::Other { root, unranked } => {
+        Newest::Other {
+            root,
+            path,
+            unranked,
+        } => {
             let Some(root) = root.to_str() else {
                 warn!(
                     session = %claude_session_id,
@@ -602,9 +633,9 @@ fn copy_transcript_among(
                     root = %root.display(),
                     "session transcript carry: the root holding the newest copy is not valid UTF-8 — carrying from the migration's source"
                 );
-                return carry_from(src_config_dir);
+                return carry_source();
             };
-            let carried = carry_from(root).inspect_err(|error| {
+            let carried = carry_copy(root, &path).inspect_err(|error| {
                 warn!(
                     session = %claude_session_id,
                     root = %root,
@@ -662,8 +693,25 @@ pub(crate) fn carry_for_respawn(
     )
 }
 
+/// The file to read the session's transcript from under `config_dir`, its
+/// subagents' `<sid>/` beside it: the recorded folder's copy, else the newest in
+/// another project folder of that account, with a link to another folder
+/// followed. A path that does not exist when there is none. Blocking: it can
+/// list `projects/`.
+pub(super) fn transcript_to_read(
+    config_dir: &Path,
+    working_dir: &str,
+    claude_session_id: &str,
+) -> PathBuf {
+    let found =
+        super::transcript::session_transcript_in(config_dir, working_dir, claude_session_id);
+    folder::real_file(config_dir, &found)
+}
+
 /// Copy the session transcript from the source account's project dir into
-/// the target account's matching project dir. The source file is never
+/// the target account's matching project dir. The source is the recorded
+/// folder's copy, else the newest in another project folder of the account, and
+/// then the destination is in the folder of the same name. The source file is never
 /// modified or removed. What happens to an existing destination depends on
 /// `main`:
 ///
@@ -750,6 +798,42 @@ fn carry_session_with<R, A>(
     working_dir: &str,
     claude_session_id: &str,
     main: MainTranscript,
+    rename_aside: R,
+    after_stat: A,
+) -> Result<TranscriptCopy, String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+    A: FnOnce(),
+{
+    // The id becomes a file name in the lookup.
+    require_session_uuid(claude_session_id)?;
+    let found = super::transcript::session_transcript_in(
+        Path::new(src_config_dir),
+        working_dir,
+        claude_session_id,
+    );
+    carry_found(
+        &found,
+        src_config_dir,
+        dst_config_dir,
+        working_dir,
+        claude_session_id,
+        main,
+        rename_aside,
+        after_stat,
+    )
+}
+
+/// [`carry_session_with`] for the copy at `found`, a transcript of the session
+/// in some project folder of `src_config_dir`.
+#[allow(clippy::too_many_arguments)]
+fn carry_found<R, A>(
+    found: &Path,
+    src_config_dir: &str,
+    dst_config_dir: &str,
+    working_dir: &str,
+    claude_session_id: &str,
+    main: MainTranscript,
     mut rename_aside: R,
     after_stat: A,
 ) -> Result<TranscriptCopy, String>
@@ -758,11 +842,13 @@ where
     A: FnOnce(),
 {
     require_session_uuid(claude_session_id)?;
-    let src = super::transcript::session_transcript_path(
-        Path::new(src_config_dir),
-        working_dir,
-        claude_session_id,
-    );
+    let src_root = Path::new(src_config_dir);
+    // The bytes and the `<sid>/` come from the real file; the destination's
+    // folder is named after the copy as found.
+    let src = folder::real_file(src_root, found);
+    let recorded =
+        super::transcript::session_transcript_path(src_root, working_dir, claude_session_id);
+    let found_elsewhere = folder::folder_name(found) != folder::folder_name(&recorded);
     let dst = super::transcript::session_transcript_path(
         Path::new(dst_config_dir),
         working_dir,
@@ -778,13 +864,52 @@ where
     let dst_present = dst
         .try_exists()
         .map_err(|e| format!("stat {} failed: {e}", dst.display()))?;
-    let dst = match (dst_present, src.parent().and_then(Path::file_name)) {
+    // A source found in another folder than the recorded one keeps its folder's
+    // name even when the recorded folder holds a copy here: that copy is not
+    // the one to resume, and a migration moves it aside below.
+    let dst = match (dst_present && !found_elsewhere, folder::folder_name(found)) {
         (false, Some(src_dir_name)) => Path::new(dst_config_dir)
             .join("projects")
             .join(src_dir_name)
             .join(format!("{claude_session_id}.jsonl")),
         _ => dst,
     };
+    // Beside the real file here too: writing to a link's own path would put a
+    // file in its place and leave the older copy behind it.
+    let dst_root = Path::new(dst_config_dir);
+    let mut dst = folder::real_file(dst_root, &dst);
+    let dst_copies = if main == MainTranscript::LiveSourceWins {
+        folder::copies_in(dst_root, working_dir, claude_session_id)
+    } else {
+        folder::Copies::default()
+    };
+    // The destination may reach the live file itself, through a folder the
+    // accounts share or a link from one into the other. Then there is nothing
+    // to copy, and nothing may rename or replace it.
+    let same_file =
+        folder::same_file_among(&dst_copies, &src).map(|held| folder::real_file(dst_root, held));
+    let is_same_file = same_file.is_some();
+    if let Some(held) = same_file {
+        info!(
+            session = %claude_session_id,
+            src = %src.display(),
+            dst = %held.display(),
+            "session transcript carry: the destination account reaches the live transcript itself — kept in place"
+        );
+        // Only "not found" means the source has no `<sid>/` of its own.
+        let nothing_beside = path_is_free(&src.with_file_name(claude_session_id));
+        if nothing_beside || folder::same_folder(&held, &src) {
+            return newest::keep_destination(
+                held,
+                dst_config_dir,
+                working_dir,
+                claude_session_id,
+                &mut rename_aside,
+            );
+        }
+        // A link to the file alone: the source's `<sid>/` is still to be carried.
+        dst = held;
+    }
     let src_meta = std::fs::metadata(&src)
         .map_err(|e| format!("source transcript missing at {}: {e}", src.display()))?;
     let src_len = src_meta.len();
@@ -804,6 +929,9 @@ where
     after_stat();
     let main_verdict = match dst_len {
         None => Verdict::Write,
+        // Not compared: a file that grows between the two reads would be a
+        // prefix of itself, and be replaced by a copy of itself.
+        Some(_) if is_same_file => Verdict::Current,
         // A migration resumes the LIVE source, whatever the sizes: only a
         // byte-identical destination is current, a strict byte-prefix is
         // extended, and anything else — the same size with other bytes, or
@@ -843,53 +971,26 @@ where
             }
         },
     };
-    // `settled` is `Some` exactly when this carry wrote `dst`: the outcome of
-    // settling the copy's end onto a line boundary ([`settle_jsonl_end`]),
-    // done on the `.partial` BEFORE its rename so the file that appears at
-    // `dst` already ends on one, and nothing reopens `dst` after the rename
-    // (round-13 review S2: a concurrent carry could have replaced it by then).
-    let (main_carry, settled) = match (main_verdict, main) {
-        (Verdict::Write, _) => {
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {} failed: {e}", parent.display()))?;
-            }
-            let settled = copy_via_partial_with(&src, &dst, settle_jsonl_end)
-                .map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), dst.display()))?;
-            let carry = if dst_len.is_some() {
-                MainCarry::ExtendedPrefix
-            } else {
-                MainCarry::Copied
-            };
-            (carry, Some(settled))
-        }
-        // Byte-identical by `live_jsonl_verdict` — not re-judged by the stale
-        // stats.
-        (Verdict::Current, MainTranscript::LiveSourceWins) => (MainCarry::Present, None),
-        (Verdict::Current, _) if dst_len.is_some_and(|len| len >= src_len) => {
-            (MainCarry::Present, None)
-        }
-        (Verdict::Current, _) => (MainCarry::KeptExisting, None),
-        (Verdict::Diverged, MainTranscript::LiveSourceWins) => {
-            let (carry, settled) = preserve_diverged_main(
-                &src,
-                &dst,
-                (
-                    &src.with_file_name(claude_session_id),
-                    &dst.with_file_name(claude_session_id),
-                ),
-                &mut rename_aside,
-            )?;
-            (carry, Some(settled))
-        }
-        (Verdict::Diverged, _) => {
-            warn!(
-                from = %src.display(),
-                to = %dst.display(),
-                "session transcript carry: the destination <sid>.jsonl is not a prefix of the source's (a fork) — kept, not overwritten"
-            );
-            (MainCarry::KeptExisting, None)
-        }
+    // Before the first write: `--resume` may take any other copy left in this
+    // account, so they go aside, and come back when the transcript cannot be
+    // written after all.
+    let moved = if main == MainTranscript::LiveSourceWins {
+        folder::move_others_aside(dst_copies, &dst, &mut rename_aside)?
+    } else {
+        folder::MovedAside::default()
+    };
+    let written = write_main_transcript(
+        &src,
+        &dst,
+        claude_session_id,
+        main,
+        main_verdict,
+        (src_len, dst_len),
+        &mut rename_aside,
+    );
+    let (main_carry, settled) = match written {
+        Ok(written) => written,
+        Err(error) => return Err(error + &moved.restore()),
     };
     // Which side ran the session last, decided once from the append-only main
     // transcript. Sidecars that are rewritten in place (not appended) follow
@@ -1014,6 +1115,71 @@ where
         subagents,
         carried_from: PathBuf::from(src_config_dir),
     })
+}
+
+/// Write, extend or keep the main transcript at `dst` as `verdict` says.
+/// `lens` are the source's and the destination's sizes as stat'ed for it.
+///
+/// `settled` is `Some` exactly when this carry wrote `dst`: the outcome of
+/// settling the copy's end onto a line boundary ([`settle_jsonl_end`]),
+/// done on the `.partial` BEFORE its rename so the file that appears at
+/// `dst` already ends on one, and nothing reopens `dst` after the rename
+/// (round-13 review S2: a concurrent carry could have replaced it by then).
+fn write_main_transcript<R>(
+    src: &Path,
+    dst: &Path,
+    claude_session_id: &str,
+    main: MainTranscript,
+    verdict: Verdict,
+    (src_len, dst_len): (u64, Option<u64>),
+    rename_aside: &mut R,
+) -> Result<(MainCarry, Option<std::io::Result<u64>>), String>
+where
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    match (verdict, main) {
+        (Verdict::Write, _) => {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {} failed: {e}", parent.display()))?;
+            }
+            let settled = copy_via_partial_with(src, dst, settle_jsonl_end)
+                .map_err(|e| format!("copy {} -> {} failed: {e}", src.display(), dst.display()))?;
+            let carry = if dst_len.is_some() {
+                MainCarry::ExtendedPrefix
+            } else {
+                MainCarry::Copied
+            };
+            Ok((carry, Some(settled)))
+        }
+        // Byte-identical by `live_jsonl_verdict` — not re-judged by the stale
+        // stats.
+        (Verdict::Current, MainTranscript::LiveSourceWins) => Ok((MainCarry::Present, None)),
+        (Verdict::Current, _) if dst_len.is_some_and(|len| len >= src_len) => {
+            Ok((MainCarry::Present, None))
+        }
+        (Verdict::Current, _) => Ok((MainCarry::KeptExisting, None)),
+        (Verdict::Diverged, MainTranscript::LiveSourceWins) => {
+            let (carry, settled) = preserve_diverged_main(
+                src,
+                dst,
+                (
+                    &src.with_file_name(claude_session_id),
+                    &dst.with_file_name(claude_session_id),
+                ),
+                rename_aside,
+            )?;
+            Ok((carry, Some(settled)))
+        }
+        (Verdict::Diverged, _) => {
+            warn!(
+                from = %src.display(),
+                to = %dst.display(),
+                "session transcript carry: the destination <sid>.jsonl is not a prefix of the source's (a fork) — kept, not overwritten"
+            );
+            Ok((MainCarry::KeptExisting, None))
+        }
+    }
 }
 
 /// Why [`preserve_diverged_and_copy`] did not leave the source in place.

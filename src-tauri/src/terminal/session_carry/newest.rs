@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::warn;
 
+use super::folder::{copies_in, move_others_aside, real_file};
 use super::{
     carried_subagents, is_jsonl, prefix_relation, walk_session_dir, CarriedFile, CarryWrite,
     FileStamp, MainCarry, PrefixRelation, SessionDirCarry, TranscriptCopy, WalkEvent,
@@ -61,17 +62,22 @@ use super::{
 pub(super) enum Newest {
     /// The migration's source holds it, alone or byte-identical with other
     /// copies. The carry runs exactly as it did before this guard.
-    Source,
-    /// The destination holds it and the source does not. Carrying the source
+    /// `path` is that copy, in whichever project folder it is.
+    Source { path: PathBuf },
+    /// The destination holds it, at `path`, and the source does not. Carrying the source
     /// over it would bury the newest copy at a `.diverged-*` backup.
     /// `unranked` is `Some(reason)` when the full ranking failed for that
     /// reason and the byte prefix order alone chose the destination
     /// ([`prefix_fallback`]).
-    Destination { unranked: Option<String> },
-    /// Another root holds it, and neither the source nor the destination
+    Destination {
+        path: PathBuf,
+        unranked: Option<String>,
+    },
+    /// Another root holds it, at `path`, and neither the source nor the destination
     /// holds the same bytes. `unranked` as for [`Self::Destination`].
     Other {
         root: PathBuf,
+        path: PathBuf,
         unranked: Option<String>,
     },
     /// The ranking could not be established, for this reason.
@@ -88,7 +94,8 @@ enum Role {
     Other,
 }
 
-/// One root's copy of `<sid>.jsonl`.
+/// One copy of `<sid>.jsonl`. A root can hold several, in different project
+/// folders.
 #[derive(Debug)]
 struct RootCopy {
     root: PathBuf,
@@ -124,9 +131,11 @@ impl Order {
 /// Rank every copy of `claude_session_id`'s transcript across `src_root`,
 /// `dst_root` and `roots`. `roots` is every account root on the machine; the
 /// source and the destination are ranked whether or not they are listed in
-/// it. A copy is `session_transcript_path(root, working_dir, sid)`, the
-/// enumeration `DiskTranscriptIndex::transcript_config_dirs` uses. A root
-/// listed twice, or two roots that resolve to the same file, are one copy.
+/// it. Every copy of every root is ranked ([`super::folder::copies_in`]), not
+/// only the one in the recorded project folder: a stale copy there would hide
+/// the live one in another folder, and the migration would then move the live
+/// one aside. A root listed twice, or two paths that resolve to the same file,
+/// are one copy.
 ///
 /// When any copy cannot be ranked, the verdict falls back to what the byte
 /// prefix order alone proves among the copies that could be read
@@ -157,7 +166,10 @@ pub(super) fn rank(
 }
 
 /// The verdict naming `class`'s holder: the source when it is in the class,
-/// else the destination, else the first other root in listing order.
+/// else the destination, else the first other root in listing order. Of
+/// several copies one holder has in the class, the first listed with a `<sid>/`
+/// beside it: a transcript copied to another folder by hand left its subagents
+/// where it was. Without any, the first listed.
 fn verdict_for(
     copies: &[RootCopy],
     classes: &Classes,
@@ -170,14 +182,33 @@ fn verdict_for(
         .filter(|&(_, &c)| c == class)
         .map(|(copy, _)| copy)
         .collect();
-    let held_by = |role: Role| members.iter().find(|copy| copy.role == role);
-    if held_by(Role::Source).is_some() {
-        Newest::Source
-    } else if held_by(Role::Destination).is_some() {
-        Newest::Destination { unranked }
+    let held_by = |role: Role| {
+        let first = members.iter().find(|copy| copy.role == role)?;
+        let mut same_root = members
+            .iter()
+            .filter(|copy| copy.role == role && copy.root == first.root);
+        let whole = same_root.find(|copy| {
+            let real = real_file(&copy.root, &copy.path);
+            // `<sid>.jsonl` -> `<sid>`
+            let beside = std::fs::symlink_metadata(real.with_extension(""));
+            // Not through a link: the carry does not follow one.
+            beside.is_ok_and(|meta| meta.is_dir())
+        });
+        Some(*whole.unwrap_or(first))
+    };
+    if let Some(copy) = held_by(Role::Source) {
+        Newest::Source {
+            path: copy.path.clone(),
+        }
+    } else if let Some(copy) = held_by(Role::Destination) {
+        Newest::Destination {
+            path: copy.path.clone(),
+            unranked,
+        }
     } else if let Some(copy) = held_by(Role::Other) {
         Newest::Other {
             root: copy.root.clone(),
+            path: copy.path.clone(),
             unranked,
         }
     } else {
@@ -185,11 +216,11 @@ fn verdict_for(
     }
 }
 
-/// Every root's copy of the transcript, the source's first and the
-/// destination's second when they exist, plus why each copy that could not
-/// be ranked was left out. A root whose copy is absent is left out silently;
-/// one whose path cannot be stat'ed, or is not a regular file, is left out
-/// with a reason. The same file reached twice (a root listed again, or
+/// Every root's copies of the transcript, the source's first and then the
+/// destination's when they exist, plus why each copy that could not be ranked
+/// was left out. Within a root the recorded folder's is first. A root with no
+/// copy is left out silently; a root that cannot be listed completely, or a
+/// path that cannot be stat'ed or is not a regular file, gives a reason. The same file reached twice (a root listed again, or
 /// spelled another way) is kept once, under the first role it was listed
 /// with. Comparing a live file with itself is not free and not even
 /// reliable: a write between the two length reads makes it a strict prefix
@@ -208,31 +239,17 @@ fn copies_of(
     let mut failures: Vec<String> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     for (root, role) in listed {
-        let path = crate::terminal::transcript::session_transcript_path(
-            root,
-            working_dir,
-            claude_session_id,
-        );
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() => {}
-            Ok(_) => {
-                failures.push(format!("{} is not a regular file", path.display()));
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                failures.push(format!("stat {} failed: {e}", path.display()));
-                continue;
+        let held = copies_in(root, working_dir, claude_session_id);
+        failures.extend(held.failures);
+        for path in held.paths {
+            if seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+                copies.push(RootCopy {
+                    root: root.to_path_buf(),
+                    path,
+                    role,
+                });
             }
         }
-        if !seen.insert(std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
-            continue;
-        }
-        copies.push(RootCopy {
-            root: root.to_path_buf(),
-            path,
-            role,
-        });
     }
     (copies, failures)
 }
@@ -363,22 +380,30 @@ fn newest_head(copies: &[RootCopy], classes: &Classes) -> Result<usize, String> 
 /// - failing that, the destination wins when it is one of them, since it is
 ///   then kept in place rather than buried under an older copy;
 /// - otherwise `None`: UNKNOWN, and the carry reads the source.
+///
+/// When the source holds several copies, a class counts as newer only when it
+/// extends or is each of them: which one the carry would read otherwise is not
+/// known here.
 fn prefix_fallback(copies: &[RootCopy], classes: &Classes) -> Option<usize> {
-    let class_with = |role: Role| {
-        copies
-            .iter()
-            .position(|copy| copy.role == role)
-            .map(|i| classes.class_of[i])
+    let classes_with = |role: Role| -> Vec<usize> {
+        let held = copies.iter().zip(&classes.class_of);
+        held.filter(|(copy, _)| copy.role == role)
+            .map(|(_, &class)| class)
+            .collect()
     };
-    let source = class_with(Role::Source)?;
+    let sources = classes_with(Role::Source);
     let extensions: Vec<usize> = (0..classes.count())
-        .filter(|&c| classes.older(source, c))
+        .filter(|&c| sources.iter().any(|&s| classes.older(s, c)))
+        .filter(|&c| sources.iter().all(|&s| s == c || classes.older(s, c)))
         .collect();
     let greatest = extensions
         .iter()
         .copied()
         .find(|&g| extensions.iter().all(|&e| e == g || classes.older(e, g)));
-    greatest.or_else(|| class_with(Role::Destination).filter(|d| extensions.contains(d)))
+    greatest.or_else(|| {
+        let mut held = classes_with(Role::Destination).into_iter();
+        held.find(|d| extensions.contains(d))
+    })
 }
 
 /// How the bytes of `a` relate to those of `b`. Each direction is one
@@ -427,9 +452,12 @@ fn newest_turn_ms(path: &Path) -> Result<i64, String> {
 }
 
 /// The carry's answer when the destination already holds the newest copy
-/// ([`Newest::Destination`]). It writes nothing. The destination's
-/// `<sid>.jsonl` and `<sid>/` stay exactly as they are, and the returned
-/// [`TranscriptCopy`] describes them as carried from the destination itself:
+/// ([`Newest::Destination`]): `path`, in whichever project folder it is. It
+/// carries nothing. The destination's `<sid>.jsonl` and `<sid>/` stay exactly
+/// as they are. Any OTHER copy of the session in that account is moved aside
+/// ([`move_others_aside`]), since `--resume` could take it instead; when that
+/// fails, so does this. The returned [`TranscriptCopy`] describes the kept copy
+/// as carried from the destination itself:
 ///
 /// - [`MainCarry::Present`], and [`TranscriptCopy::carried_from`] is
 ///   `dst_config_dir`;
@@ -456,15 +484,13 @@ fn newest_turn_ms(path: &Path) -> Result<i64, String> {
 /// then be copied over itself and renamed into place, and the writer's later
 /// appends would go to the unlinked file.
 pub(super) fn keep_destination(
+    path: PathBuf,
     dst_config_dir: &str,
     working_dir: &str,
     claude_session_id: &str,
+    rename_aside: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<TranscriptCopy, String> {
-    let path = crate::terminal::transcript::session_transcript_path(
-        Path::new(dst_config_dir),
-        working_dir,
-        claude_session_id,
-    );
+    let dst_root = Path::new(dst_config_dir);
     match FileStamp::of(&path) {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -480,7 +506,13 @@ pub(super) fn keep_destination(
             ))
         }
     }
-    let session_dir_path = path.with_file_name(claude_session_id);
+    // Nothing is written after this that could fail, so nothing moves back.
+    let _moved = move_others_aside(
+        copies_in(dst_root, working_dir, claude_session_id),
+        &path,
+        rename_aside,
+    )?;
+    let session_dir_path = real_file(dst_root, &path).with_file_name(claude_session_id);
     let mut session_dir = SessionDirCarry::default();
     let mut files: Vec<CarriedFile> = Vec::new();
     match std::fs::symlink_metadata(&session_dir_path) {

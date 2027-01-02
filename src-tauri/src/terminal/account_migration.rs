@@ -1138,12 +1138,19 @@ pub(crate) fn record_limit_stop(
             "session record has no working_dir — cannot locate transcript".to_string(),
         );
     };
-    let path = super::transcript::session_transcript_path(
+    // In whichever project folder it is, since the move finds it there too.
+    let path = super::session_carry::transcript_to_read(
         Path::new(src),
         working_dir,
         &record.claude_session_id,
     );
     super::limit_stop::transcript_limit_stop(&path)
+}
+
+/// Blocking: does account `src` hold the session's transcript, in any project
+/// folder, as the carry looks? A stat that fails is an error, not "no".
+fn holds_transcript(src: &str, working_dir: &str, sid: &str) -> std::io::Result<bool> {
+    super::transcript::session_transcript_in(Path::new(src), working_dir, sid).try_exists()
 }
 
 /// The log line for a hint that does nothing.
@@ -2872,13 +2879,9 @@ pub(crate) async fn resolve_migration_subject(
                     let has_transcript = match record.working_dir.as_deref() {
                         None => Ok(false),
                         Some(wd) => {
-                            let path = super::transcript::session_transcript_path(
-                                Path::new(&src),
-                                wd,
-                                &sid,
-                            );
+                            let (src, wd, sid) = (src.clone(), wd.to_string(), sid.clone());
                             qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(
-                                move || path.try_exists(),
+                                move || holds_transcript(&src, &wd, &sid),
                             )
                             .await
                             .unwrap_or_else(|e| {
@@ -5067,6 +5070,56 @@ mod tests {
                 assert_eq!(stop.resets_at_ms, Some(1_795_032_000_000));
             }
             other => panic!("expected the subagent's stop, read {other:?}"),
+        }
+    }
+
+    /// The same stop when the session's transcript is in another project folder
+    /// than the recorded one: alone there, and behind a link in the recorded
+    /// folder (the subagents are beside the real file).
+    #[test]
+    fn the_hint_read_finds_a_stop_in_another_project_folder() {
+        let working_dir = "/work/limit-reentry-proj";
+        let sid = "0f1e2d3c-4b5a-4968-8776-655443322110";
+        for linked in [false, true] {
+            if linked && cfg!(not(unix)) {
+                continue;
+            }
+            let config = tempfile::tempdir().expect("tempdir");
+            let projects = config.path().join("projects");
+            let other = projects.join("-work-elsewhere");
+            let subagents = other.join(sid).join("subagents");
+            std::fs::create_dir_all(&subagents).expect("mkdir");
+            let main = other.join(format!("{sid}.jsonl"));
+            std::fs::write(
+                &main,
+                include_str!("fixtures/limit_stop/subagent_parent.jsonl"),
+            )
+            .expect("write main");
+            std::fs::write(
+                subagents.join("agent-a0c1d2e3f4a5b6c7d.jsonl"),
+                include_str!("fixtures/limit_stop/subagent_stop.jsonl"),
+            )
+            .expect("write subagent");
+            #[cfg(unix)]
+            if linked {
+                let recorded =
+                    projects.join(super::super::transcript::encode_project_path(working_dir));
+                std::fs::create_dir_all(&recorded).expect("mkdir");
+                std::os::unix::fs::symlink(&main, recorded.join(format!("{sid}.jsonl")))
+                    .expect("link");
+            }
+            let mut rec = session_record(sid, "t-1", None);
+            rec.working_dir = Some(working_dir.to_string());
+            let src = config.path().to_str().expect("utf-8 path");
+            // The rebound record's check looks there as well.
+            assert!(holds_transcript(src, working_dir, sid).expect("stat"));
+            assert!(!holds_transcript(src, working_dir, "no-such-session").expect("stat"));
+            match record_limit_stop(&rec, src) {
+                super::super::limit_stop::LimitStopRead::Stopped(stop) => {
+                    assert_eq!(stop.entry_uuid, "5a000004-0000-4000-8000-000000000004");
+                }
+                unread => panic!("linked={linked}: read {unread:?}"),
+            }
         }
     }
 

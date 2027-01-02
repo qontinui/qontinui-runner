@@ -138,6 +138,7 @@ fn assert_kept(carried: &TranscriptCopy, dst: &Path, body: &str, case: &str) {
 fn other(root: &Path) -> Newest {
     Newest::Other {
         root: root.to_path_buf(),
+        path: main_path(root),
         unranked: None,
     }
 }
@@ -250,7 +251,10 @@ fn a_destination_that_holds_the_newest_copy_is_kept_in_place() {
 
         assert_eq!(
             rank(&src, &dst, &[], WD, SID),
-            Newest::Destination { unranked: None },
+            Newest::Destination {
+                path: main_path(&dst),
+                unranked: None,
+            },
             "{case}"
         );
         let carried = carry(&[], &src, &dst);
@@ -304,7 +308,10 @@ fn an_unrankable_third_root_does_not_bury_a_destination_that_extends_the_source(
     assert!(
         matches!(
             rank(&src, &dst, &all, WD, SID),
-            Newest::Destination { unranked: Some(_) }
+            Newest::Destination {
+                unranked: Some(_),
+                ..
+            }
         ),
         "{:?}",
         rank(&src, &dst, &all, WD, SID)
@@ -573,7 +580,7 @@ fn an_unrankable_fourth_root_does_not_stop_a_proven_extension_being_carried() {
 
         let verdict = rank(&src, &dst, &all, WD, SID);
         assert!(
-            matches!(&verdict, Newest::Other { root, unranked: Some(_) } if *root == third),
+            matches!(&verdict, Newest::Other { root, unranked: Some(_), .. } if *root == third),
             "{case}: {verdict:?}"
         );
         let carried = carry(&all, &src, &dst);
