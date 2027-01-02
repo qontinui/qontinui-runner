@@ -40,6 +40,7 @@ import { CiRunnerSettings } from "./CiRunnerSettings";
 import { AppFreshnessSettings } from "./AppFreshnessSettings";
 import { DevenvEnrollSettings } from "./DevenvEnrollSettings";
 import { DevLoopSettings } from "./DevLoopSettings";
+import { TutorialsSettings } from "./TutorialsSettings";
 import {
   DEFAULT_SETTINGS_SUB_TAB,
   migrateSettingsSubTab,
@@ -309,6 +310,8 @@ export function Settings({ defaultTab, onLog, onDebugModeChange }: SettingsProps
         return <ResourceGuardSettings onLog={onLog} />;
       case "advanced":
         return <AdvancedSettings onLog={onLog} onDebugModeChange={onDebugModeChange} />;
+      case "tutorials":
+        return <TutorialsSettings />;
       case "updates":
         return <UpdateSettings onLog={onLog} />;
       default:

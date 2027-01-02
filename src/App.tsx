@@ -85,7 +85,7 @@ import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
 import { resolveAuthGatePresentation } from "./lib/authGatePresentation";
 import { LogSourcePicker } from "./components/LogSourcePicker";
-import { gestureSource, type TabChangeSource } from "./components/navigation";
+import { type TabChangeSource } from "./components/navigation";
 import { TerminalPage } from "./components/terminal";
 import { ProjectListMenu } from "./components/terminal/ProjectListMenu";
 import { TerminalPageTabBar } from "./components/terminal/TerminalPageTabBar";
@@ -337,10 +337,6 @@ function AppContent() {
       if (source === "operator") focusOpenedProject();
     },
     [focusOpenedProject, setActiveTab],
-  );
-  const handleProjectOpened = useCallback(
-    () => showOpenedProject(gestureSource()),
-    [showOpenedProject],
   );
   const { popOutPage } = useTerminalWindowActions();
   const [showReorganize, setShowReorganize] = useState(false);
@@ -774,7 +770,6 @@ function AppContent() {
               <TabContent
                 activeTab={activeTab}
                 setActiveTab={setActiveTab}
-                onProjectOpened={handleProjectOpened}
                 addLog={addLog}
                 uiState={uiState}
                 modalState={modalState}
@@ -1102,10 +1097,10 @@ function AppWithTutorials() {
           Now1HzProvider — Phase 2 of the stuck-session heartbeat plan.
           Runs ONE 1000ms interval and broadcasts Date.now() to every
           consumer (HoldingLockBanner, WaitingLockBanner,
-          FileActivityPanel, TerminalTabBar tooltip ticks) so we don't
+          TerminalTabBar tooltip ticks) so we don't
           burn three+ private intervals on the same cadence. Mounted
           here because every consumer of useNow1Hz lives under
-          AppContent — TerminalPage, FileActivityPanel, etc.
+          AppContent — TerminalPage etc.
         */}
         <Now1HzProvider>
           <AppContent />

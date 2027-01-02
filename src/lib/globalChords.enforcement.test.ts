@@ -387,8 +387,6 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/orchestration-loop/OrchestrationLoopPanel.tsx",
   "components/pipeline-events/PipelineEventsTimeline.tsx",
   "components/process-manager/ProcessManagerTab.tsx",
-  "components/projects/FrontPageAddress.tsx",
-  "components/projects/FrontPageSetup.tsx",
   "components/prompt-versions/PromptVersionHistory.tsx",
   "components/reflection-dashboard/StepProvenanceTimeline.tsx",
   "components/run-recap/AutomationTab.tsx",

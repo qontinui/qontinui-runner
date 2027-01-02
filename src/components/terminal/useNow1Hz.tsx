@@ -1,15 +1,14 @@
 /**
  * Singleton 1Hz re-render primitive.
  *
- * The runner has at least three components that today each manage a
- * private `setInterval(() => setNowMs(Date.now()), 1000)` so their
- * "Ns since" labels keep ticking — {@link HoldingLockBanner},
- * {@link WaitingLockBanner}, and `FileActivityPanel`. Independent
+ * Several components of the runner used to manage a private `setInterval(() => setNowMs(Date.now()), 1000)` so their
+ * "Ns since" labels keep ticking — {@link HoldingLockBanner}
+ * and {@link WaitingLockBanner} among them. Independent
  * intervals on the same cadence are wasteful (each schedules its own
  * `MessageChannel`/`Timer` fire) and drift apart visually as React
  * batches the resulting state updates differently per component.
  *
- * Phase 2 of the stuck-session heartbeat plan collapses those three
+ * Phase 2 of the stuck-session heartbeat plan collapses those
  * tickers into one shared interval via React context:
  *
  *   - {@link Now1HzProvider} runs ONE 1000ms interval and broadcasts

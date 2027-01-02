@@ -672,11 +672,11 @@ function layoutOf(elements, id) {
 
 /**
  * Put the TERMINAL page on screen before an on-page arm reads it, and say
- * whether it is. The runner lands on the Projects page; there every terminal
+ * whether it is. The runner can open on another page; there every terminal
  * element is registered but reads `no-layout` (rect 0x0), the spawn-tenant
  * picker is unregistered, and a badge expectation derived from that is a
- * vacuous "absent" (finding db6a44ec). A restart re-lands on Projects, so this
- * runs before every on-page pass, not once.
+ * vacuous "absent" (finding db6a44ec). A restart can land on another page again, so
+ * this runs before every on-page pass, not once.
  *
  * The page is laid out when `TERMINAL_PAGE_MARKER_ID` reads laid out — never
  * judged by the nav item, whose own state after the click reads `no-layout`

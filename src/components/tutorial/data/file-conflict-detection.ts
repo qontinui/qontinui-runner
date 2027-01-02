@@ -17,7 +17,7 @@ export const fileConflictDetectionTutorial: Tutorial = {
   duration: "8 minutes",
   difficulty: "intermediate",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["file-registry", "concurrent-sessions", "conflict-detection", "terminal", "featured"],
   prerequisites: ["getting-started"],

@@ -315,7 +315,7 @@ describe("computeVisiblePages (default-tab visibility)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Projects dashboard §7.2 — `defaultWorkingDir` + dangling-page-id tolerance.
+// projects-dashboard plan §7.2 — `defaultWorkingDir` + dangling-page-id tolerance.
 // ---------------------------------------------------------------------------
 
 describe("applyPageDefaultWorkingDir", () => {

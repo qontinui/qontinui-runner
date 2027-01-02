@@ -47,15 +47,15 @@ describe("readSetTabPageIds", () => {
 
   it("reports the deepest visible nested page id and its chain", () => {
     render(`
-      <div data-page-id="productivity">
+      <div data-page-id="runs">
         <section>
-          <div data-page-id="productivity-calendar"><span></span></div>
+          <div data-page-id="runs-calendar"><span></span></div>
         </section>
       </div>`);
     expect(readSetTabPageIds(document)).toEqual({
-      pageId: "productivity",
-      activePageId: "productivity-calendar",
-      pageIdChain: ["productivity", "productivity-calendar"],
+      pageId: "runs",
+      activePageId: "runs-calendar",
+      pageIdChain: ["runs", "runs-calendar"],
     });
   });
 
@@ -128,11 +128,11 @@ describe("readSetTabPageIds", () => {
 
   it("collapses consecutive duplicate ids and orders the chain outer to inner", () => {
     render(`
-      <div data-page-id="projects">
-        <div data-page-id="projects">
-          <div><div data-page-id="project-detail"></div></div>
+      <div data-page-id="specs">
+        <div data-page-id="specs">
+          <div><div data-page-id="spec-detail"></div></div>
         </div>
       </div>`);
-    expect(readSetTabPageIds(document).pageIdChain).toEqual(["projects", "project-detail"]);
+    expect(readSetTabPageIds(document).pageIdChain).toEqual(["specs", "spec-detail"]);
   });
 });

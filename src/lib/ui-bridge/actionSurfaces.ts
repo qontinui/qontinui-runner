@@ -113,8 +113,6 @@
  *     so it is not evidence that `save` is inert on an undeclared key.
  *   - `dev-giant-scc-fixture.close` — its only candidate invoke also appeared
  *     in the baseline window, so the measurement cannot separate them.
- *   - Every component on a route the harness never visited (projects,
- *     productivity). Not measured at all.
  *
  * So this list is a FLOOR, not a census.
  *

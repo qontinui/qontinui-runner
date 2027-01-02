@@ -3497,42 +3497,6 @@
       "version": 1
     },
     {
-      "logicalName": "help-page-heading",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Help"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "HelpTab",
-        "description": "Users can access structured learning resources to understand how to use the runner features effectively"
-      },
-      "version": 1
-    },
-    {
-      "logicalName": "help-section-tabs",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "role": "tablist"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "HelpTab",
-        "description": "Users can navigate between help sections (Tutorials, Shortcuts, Getting Started, Documentation, Troubleshooting, About)"
-      },
-      "version": 1
-    },
-    {
       "logicalName": "tutorials-section",
       "selectors": [
         {
@@ -3545,7 +3509,7 @@
         }
       ],
       "metadata": {
-        "component": "HelpTab",
+        "component": "TutorialsSettings",
         "description": "Users can browse available tutorials with descriptions of what each tutorial teaches"
       },
       "version": 1
@@ -3564,62 +3528,8 @@
         }
       ],
       "metadata": {
-        "component": "HelpTab",
+        "component": "TutorialsSettings",
         "description": "Users can start an interactive tutorial that guides them through the application"
-      },
-      "version": 1
-    },
-    {
-      "logicalName": "shortcuts-section",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Shortcuts"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "HelpTab",
-        "description": "Users can view a comprehensive list of all keyboard shortcuts organized by feature area"
-      },
-      "version": 1
-    },
-    {
-      "logicalName": "troubleshooting-section",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Troubleshooting"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "HelpTab",
-        "description": "Users can find solutions to common issues and error messages"
-      },
-      "version": 1
-    },
-    {
-      "logicalName": "about-section",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "About"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "HelpTab",
-        "description": "Users can view the current application version, build information, and credits"
       },
       "version": 1
     },

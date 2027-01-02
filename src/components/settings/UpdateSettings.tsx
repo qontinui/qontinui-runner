@@ -1,11 +1,14 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, RefreshCw, CheckCircle, AlertCircle, Info } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { Download, RefreshCw, CheckCircle, AlertCircle, Bug, Info } from "lucide-react";
 import { SectionHeader } from "./SectionHeader";
 import { getStatusColors } from "@/design-system";
 import type { LogFunction, UpdateInfo, UpdateStatus } from "./types";
 import { describeThrown } from "@/lib/utils";
 import { isUpdateEgressOff, UPDATE_EGRESS_OFF_MESSAGE } from "./egressPrivacyHelpers";
+
+const REPORT_ISSUES_URL = "https://github.com/qontinui/qontinui-runner/issues";
 
 interface UpdateSettingsProps {
   onLog: LogFunction;
@@ -97,6 +100,14 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
     }
   };
 
+  const reportIssues = async () => {
+    try {
+      await openUrl(REPORT_ISSUES_URL);
+    } catch (err) {
+      onLog("error", describeThrown(err, `Could not open ${REPORT_ISSUES_URL}`));
+    }
+  };
+
   const formatLastChecked = () => {
     if (!lastChecked) return "Never";
     return lastChecked.toLocaleString();
@@ -116,12 +127,24 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
 
         <div className="flex items-center justify-between">
           <div className="space-y-1">
-            <div
-              data-content-role="metric"
-              data-content-label="current version"
-              className="text-xl font-bold text-primary"
-            >
-              v{updateInfo?.current_version || "0.1.0"}
+            <div className="flex items-baseline gap-3">
+              <div
+                data-content-role="metric"
+                data-content-label="current version"
+                className="text-xl font-bold text-primary"
+              >
+                v{updateInfo?.current_version || "0.1.0"}
+              </div>
+              <button
+                type="button"
+                onClick={() => void reportIssues()}
+                title={REPORT_ISSUES_URL}
+                data-ui-bridge-id="settings.report-issues"
+                className="flex items-center gap-1 text-xs text-primary hover:underline"
+              >
+                <Bug className="w-3 h-3" />
+                Report Issues
+              </button>
             </div>
             <div
               data-content-role="body-text"

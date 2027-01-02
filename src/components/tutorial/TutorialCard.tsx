@@ -1,7 +1,7 @@
 /**
  * TutorialCard Component
  *
- * Displays a tutorial in a card format for listing in the help tab.
+ * Displays a tutorial in a card format for the list in Settings.
  */
 
 import { Clock, BookOpen, CheckCircle2, PlayCircle, RotateCcw } from "lucide-react";
@@ -117,13 +117,18 @@ export function TutorialCard({
           <div className="flex items-center gap-2 mt-4">
             {isInProgress && onResume ? (
               <>
-                <button onClick={onResume} className="btn-primary flex items-center gap-2 text-sm">
+                <button
+                  onClick={onResume}
+                  data-ui-bridge-id={`tutorials.start-${tutorial.id}`}
+                  className="btn-primary flex items-center gap-2 text-sm"
+                >
                   <PlayCircle className="w-4 h-4" />
                   Resume
                 </button>
                 {onRestart && (
                   <button
                     onClick={onRestart}
+                    data-ui-bridge-id={`tutorials.restart-${tutorial.id}`}
                     className="btn-secondary flex items-center gap-2 text-sm"
                   >
                     <RotateCcw className="w-4 h-4" />
@@ -134,13 +139,18 @@ export function TutorialCard({
             ) : isCompleted ? (
               <button
                 onClick={onRestart || onStart}
+                data-ui-bridge-id={`tutorials.start-${tutorial.id}`}
                 className="btn-secondary flex items-center gap-2 text-sm"
               >
                 <RotateCcw className="w-4 h-4" />
                 Review Again
               </button>
             ) : (
-              <button onClick={onStart} className="btn-primary flex items-center gap-2 text-sm">
+              <button
+                onClick={onStart}
+                data-ui-bridge-id={`tutorials.start-${tutorial.id}`}
+                className="btn-primary flex items-center gap-2 text-sm"
+              >
                 <PlayCircle className="w-4 h-4" />
                 Start Tutorial
               </button>

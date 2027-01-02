@@ -8,9 +8,9 @@
  * "advanced" disclosure. Landing there again would both miss the goal and
  * strand the user on a page their navigation no longer lists.
  *
- * The same holds for `projects`, the landing tab until the Terminal took its
- * place: an install that stored it is moved to `terminal`.
- * Any other stored tab still reopens.
+ * The same holds for the pages that were removed (`projects`, once the landing
+ * tab, `productivity` and `help`): an install that stored one opens on the
+ * Terminal. Any other stored tab still reopens.
  *
  * These tests pin the rule that closes it, and — just as importantly — its
  * limits: a page that is simply not a navigation item must NOT be bounced, or the
@@ -26,7 +26,7 @@ import {
 } from "@qontinui/navigation";
 
 import { resolveLandingTab, type LandingContext } from "../landing-tab";
-import { DEFAULT_TAB_ID } from "../tab-types";
+import { DEFAULT_TAB_ID, isValidTabId } from "../tab-types";
 
 // NB `productMode` is the EFFECTIVE mode, so it is always "ai" while the visual
 // disclosure is off — `ProductModeContext` pins it there. Pairing `visual: true`
@@ -48,18 +48,27 @@ describe("resolveLandingTab", () => {
     expect(resolveLandingTab("a-tab-that-never-existed", NEITHER)).toBe(DEFAULT_TAB_ID);
   });
 
-  it("lands a fresh install and a stored `projects` on the Terminal, and keeps other tabs", () => {
+  it("lands a fresh install on the Terminal, and keeps the tabs that are always there", () => {
     // Pinned against the literal ids rather than the constant: a test written in
     // terms of `DEFAULT_TAB_ID` alone passes no matter what it is set to.
     expect(resolveLandingTab(null, NEITHER)).toBe("terminal");
     expect(resolveLandingTab("a-tab-that-never-existed", NEITHER)).toBe("terminal");
 
     for (const ctx of [NEITHER, ADVANCED, VISUAL]) {
-      expect(resolveLandingTab("projects", ctx)).toBe("terminal");
       expect(resolveLandingTab("terminal", ctx)).toBe("terminal");
       expect(resolveLandingTab("settings", ctx)).toBe("settings");
     }
   });
+
+  it.each(["projects", "productivity", "help"])(
+    "lands an install that stored the removed page `%s` on the Terminal",
+    (gone) => {
+      expect(isValidTabId(gone)).toBe(false);
+      for (const ctx of [NEITHER, ADVANCED, VISUAL]) {
+        expect(resolveLandingTab(gone, ctx)).toBe("terminal");
+      }
+    },
+  );
 
   it("bounces a persisted tab that is now behind a disclosure", () => {
     // THE upgrade case: an existing runner persisted `prompt-home`, which is
@@ -138,7 +147,7 @@ describe("resolveLandingTab", () => {
     // (Runs / Findings / Memory / Knowledge / Helper Tasks) behind "Show
     // advanced automation features", and 0.4.0 carries that. Their new home is
     // the gated assertion below.
-    for (const tab of ["terminal", "productivity", "help"]) {
+    for (const tab of ["terminal", "settings"]) {
       expect(resolveLandingTab(tab, NEITHER)).toBe(tab);
     }
   });

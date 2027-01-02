@@ -308,7 +308,7 @@ export function PageSelectionPanel({
                 className="flex items-center gap-1.5 cursor-pointer"
                 title={
                   "Generate one interactive tutorial per page covering all features on " +
-                  "that page (registered with the Tutorial system). Shown via the Help tab " +
+                  "that page (registered with the Tutorial system). Shown in Settings → Tutorials " +
                   "and auto-invoked by the Home page's Explain Steps mode. One tutorial per " +
                   "page aligns with the per-page spec granularity and matches how users " +
                   "browse the app."

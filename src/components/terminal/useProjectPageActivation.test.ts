@@ -5,7 +5,7 @@
  * vitest runs `environment: "node"` with no DOM, so the hook itself is not
  * renderable here; the load-bearing decisions are exported as pure functions
  * and exercised directly (same precedent as `resolveProjectPage` in
- * `useTerminalPages.test.ts` and `deriveCardStatus` in `ProjectCard.tsx`).
+ * `useTerminalPages.test.ts`).
  *
  * The page-resolution behaviour those decisions feed — dangling-id tolerance,
  * `defaultWorkingDir` application — is already covered by
@@ -60,9 +60,9 @@ describe("planProjectActivation", () => {
   });
 
   it("falls back to the session binding when the hint's list is stale", () => {
-    // The regression this map exists for: the Projects page's in-memory list
-    // is not re-read after we persist a freshly minted binding, so a second
-    // "Work on it" would otherwise mint a SECOND page for the same project.
+    // The regression this map exists for: a project list read before we
+    // persisted a freshly minted binding, so opening the project again
+    // would otherwise mint a SECOND page for the same project.
     const bindings = new Map([["p1", "minted-page"]]);
     expect(planProjectActivation({ id: "p1" }, bindings)?.boundPageId).toBe("minted-page");
   });

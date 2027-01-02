@@ -3953,7 +3953,7 @@ mod tab_activate_tests {
     fn recently_added_tabs_are_accepted() {
         for id in &[
             "wrappers",
-            "productivity",
+            "settings-tutorials",
             "settings-account",
             "settings-notifications",
         ] {
@@ -3981,6 +3981,11 @@ mod tab_activate_tests {
             // Retired by 2026-07-26-claude-session-memory-cutover-to-coord
             // Phase 3a (memory-dir federation deleted).
             "memory-federation",
+            // Retired by 2027-01-01-the-runner-opens-on-the-terminal-with-no-sidebar
+            // Phase 3 (the pages were deleted; old links open the Terminal).
+            "projects",
+            "productivity",
+            "help",
         ] {
             assert!(
                 validate_tab_id(id).is_err(),

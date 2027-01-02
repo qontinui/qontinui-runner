@@ -209,6 +209,7 @@ const SYSTEM_PROMPT_RUNNER_PAGES: &str = r#"- page-prompt-home: Home — natural
 - page-settings-agentic: Agentic Settings — agent loop and verification config
 - page-settings-world-state-verifier: World State Verifier — verifier configuration
 - page-settings-general: General Settings — misc runner preferences
+- page-settings-tutorials: Tutorials — start an interactive tutorial
 - page-config-findings: Findings Config — finding classifier settings
 - page-config-hooks: Hooks Config — pre/post hook registration
 - page-config-log-sources: Log Sources Config — external log source wiring
@@ -217,7 +218,6 @@ const SYSTEM_PROMPT_RUNNER_PAGES: &str = r#"- page-prompt-home: Home — natural
 - page-evaluation: Evaluation — generator quality assessment
 - page-skills: Skills — skill management and approval
 - page-accessibility-explorer: Accessibility Explorer — WCAG/a11y audit
-- page-help: Help — documentation and tutorials
 "#;
 
 /// Shared footer appended after the page list (runner or caller). Generic — not

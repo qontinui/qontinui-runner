@@ -265,7 +265,7 @@ export interface TutorialTriggers {
   /** Auto-start on first app load */
   automatic?: boolean;
 
-  /** Can be manually started from help menu */
+  /** Can be manually started from the tutorials list in Settings */
   manual?: boolean;
 
   /** Tauri event name that triggers this tutorial */
@@ -288,7 +288,7 @@ export type TutorialFocusPage =
   | "library"
   | "ai"
   | "settings"
-  | "help"
+  | "settings-tutorials"
   | "evaluation"
   | "llm-analytics"
   | "cost-control"

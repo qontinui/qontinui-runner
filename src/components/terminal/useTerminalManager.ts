@@ -524,7 +524,7 @@ export function shouldIngestCreatedTerminal(
  *
  * This path never stamps a `taskRunId`. Every tab it builds is a PTY tab, and
  * the only worker mark it ever carried came from the event-based marking drain
- * that went with the Productivity scheduler — a Conductor worker's tab is
+ * that went with the local plan scheduler — a Conductor worker's tab is
  * built by `workerTabFromRecord` instead, off a durable
  * `TerminalSessionRecord`.
  *

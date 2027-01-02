@@ -538,7 +538,7 @@ export function buildTutorialPrompt(
   parts.push(`\n## Page Information\n`);
   parts.push(`- **Page name:** ${pageName}`);
   parts.push(`- **Route:** ${route}`);
-  parts.push(`- **Focus page:** "${route.replace(/^\//, "").replace(/\//g, "-") || "help"}"`);
+  parts.push(`- **Focus page:** "${route.replace(/^\//, "").replace(/\//g, "-") || "settings-tutorials"}"`);
 
   parts.push(`\n## Page Component Source\n\n\`\`\`tsx\n${pageSource.slice(0, 10000)}\n\`\`\`\n`);
 

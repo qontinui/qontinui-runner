@@ -16,7 +16,7 @@ export const knowledgeGraphTutorial: Tutorial = {
   duration: "12 minutes",
   difficulty: "advanced",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["knowledge-graph", "architecture", "cross-run", "reflection", "advanced"],
   prerequisites: ["getting-started"],

@@ -128,22 +128,28 @@ const pane = (n: number) => document.getElementById(`pane-${n}`)!;
 /** Every door an outside event can change the tab through. */
 const EVENT_DOORS: Record<string, () => void> = {
   "ui-bridge-navigate": () =>
-    window.dispatchEvent(new CustomEvent("ui-bridge-navigate", { detail: { page: "help" } })),
+    window.dispatchEvent(
+      new CustomEvent("ui-bridge-navigate", { detail: { page: "workflow-queue" } }),
+    ),
   "ui-bridge-set-tab": () =>
-    window.dispatchEvent(new CustomEvent("ui-bridge-set-tab", { detail: { tab: "help" } })),
+    window.dispatchEvent(
+      new CustomEvent("ui-bridge-set-tab", { detail: { tab: "workflow-queue" } }),
+    ),
   "ui-bridge:activate-tab": () =>
-    tauri.get("ui-bridge:activate-tab")!.forEach((h) => h({ payload: { tab_id: "help" } })),
+    tauri
+      .get("ui-bridge:activate-tab")!
+      .forEach((h) => h({ payload: { tab_id: "workflow-queue" } })),
   "test-navigation": () =>
-    tauri.get("test-navigation")!.forEach((h) => h({ payload: { page: "help" } })),
+    tauri.get("test-navigation")!.forEach((h) => h({ payload: { page: "workflow-queue" } })),
   "navigate-to-error-monitor": () =>
     window.dispatchEvent(new CustomEvent("navigate-to-error-monitor", { detail: {} })),
   "navigate-to-active": () => window.dispatchEvent(new CustomEvent("navigate-to-active")),
   navigateHandler: () =>
     (
       window as unknown as { __UI_BRIDGE__: { navigateHandler: (u: string) => void } }
-    ).__UI_BRIDGE__.navigateHandler("/help"),
-  "tutorial navigate": () => navigate("help"),
-  setActiveTab: () => nav.setActiveTab("help"),
+    ).__UI_BRIDGE__.navigateHandler("/workflow-queue"),
+  "tutorial navigate": () => navigate("workflow-queue"),
+  setActiveTab: () => nav.setActiveTab("workflow-queue"),
 };
 
 beforeEach(() => {
@@ -165,11 +171,11 @@ describe("a window bound to one terminal page", () => {
   const PINNED = "?view=terminal&window=w1&page=page-7";
 
   it("shows the Terminal, no switch, and stores no tab", async () => {
-    await openWindow(PINNED, "help");
+    await openWindow(PINNED, "workflow-queue");
     expect(nav.activeTab).toBe("terminal");
     expect(switchButton("terminal")).toBeNull();
     expect(switchButton("settings")).toBeNull();
-    expect(stored()).toBe("help");
+    expect(stored()).toBe("workflow-queue");
     // What this window shows, not what the main window stored.
     expect(readActiveTab()).toBe("terminal");
   });
@@ -186,7 +192,7 @@ describe("a window bound to one terminal page", () => {
     const { navigateHandler } = (
       window as unknown as { __UI_BRIDGE__: { navigateHandler: (u: string) => boolean } }
     ).__UI_BRIDGE__;
-    expect(navigateHandler("/help")).toBe(false);
+    expect(navigateHandler("/workflow-queue")).toBe(false);
     expect(navigateHandler("/no-such-page")).toBe(false);
   });
 
@@ -206,7 +212,7 @@ describe("a window bound to no page", () => {
     ).__UI_BRIDGE__;
     let results: boolean[] = [];
     act(() => {
-      results = [navigateHandler("/no-such-page"), navigateHandler("/help")];
+      results = [navigateHandler("/no-such-page"), navigateHandler("/workflow-queue")];
     });
     expect(results).toEqual([false, true]);
   });
@@ -218,8 +224,32 @@ describe("a window bound to no page", () => {
     expect(stored()).toBe(nav.activeTab);
   });
 
+  it.each(["projects", "productivity", "productivity-knowledge", "help"])(
+    "opens the Terminal for a link to the removed page `%s`",
+    async (gone) => {
+      const doors: Record<string, () => void> = {
+        "ui-bridge-navigate": () =>
+          window.dispatchEvent(new CustomEvent("ui-bridge-navigate", { detail: { page: gone } })),
+        "ui-bridge-set-tab": () =>
+          window.dispatchEvent(new CustomEvent("ui-bridge-set-tab", { detail: { tab: gone } })),
+        "ui-bridge:activate-tab": () =>
+          tauri.get("ui-bridge:activate-tab")!.forEach((h) => h({ payload: { tab_id: gone } })),
+        "test-navigation": () =>
+          tauri.get("test-navigation")!.forEach((h) => h({ payload: { page: gone } })),
+        navigate: () => navigate(gone),
+      };
+      await openWindow("", "workflow-queue");
+      for (const [door, open] of Object.entries(doors)) {
+        act(() => nav.setActiveTab("workflow-queue"));
+        act(open);
+        expect(nav.activeTab, door).toBe("terminal");
+        expect(stored(), door).toBe("terminal");
+      }
+    },
+  );
+
   it("shows the switch in a pop-out opened without a page", async () => {
-    await openWindow("?view=terminal&window=w2", "help");
+    await openWindow("?view=terminal&window=w2", "workflow-queue");
     expect(nav.activeTab).toBe("terminal");
     act(() => personClick(switchButton("settings")!));
     expect(nav.activeTab).toBe("settings");
@@ -230,13 +260,13 @@ describe("a window bound to no page", () => {
 
 describe("Ctrl+,", () => {
   it("opens Settings and returns to the page it was opened from", async () => {
-    await openWindow("", "help");
+    await openWindow("", "workflow-queue");
     expect(pressSettingsChord().defaultPrevented).toBe(true);
     expect(nav.activeTab).toBe("settings");
     // Walking through the panels does not lose the way back.
     act(() => nav.setActiveTab("settings-ai"));
     pressSettingsChord(document.body, { ctrlKey: false, metaKey: true });
-    expect(nav.activeTab).toBe("help");
+    expect(nav.activeTab).toBe("workflow-queue");
   });
 
   it("returns to the Terminal when the window opened on Settings", async () => {
@@ -364,7 +394,7 @@ describe("a request for the terminal's keyboard", () => {
     await show({ loaded: false });
     input.blur();
     act(() => requestTerminalFocus());
-    act(() => nav.setActiveTab("help"));
+    act(() => nav.setActiveTab("workflow-queue"));
     await show({ loaded: true });
     act(() => nav.setActiveTab("terminal"));
     expect(document.activeElement).toBe(document.body);
@@ -394,8 +424,8 @@ describe("the shell around the page", () => {
   it("says when a tab is on screen", async () => {
     await openWindow("", "terminal");
     expect(await whenTabShown("terminal", 0)).toBe(true);
-    expect(await whenTabShown("help", 0)).toBe(false);
-    act(() => nav.setActiveTab("help"));
-    expect(await whenTabShown("help", 0)).toBe(true);
+    expect(await whenTabShown("workflow-queue", 0)).toBe(false);
+    act(() => nav.setActiveTab("workflow-queue"));
+    expect(await whenTabShown("workflow-queue", 0)).toBe(true);
   });
 });

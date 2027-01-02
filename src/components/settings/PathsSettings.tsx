@@ -247,7 +247,7 @@ export function PathsSettings({ onLog }: PathsSettingsProps) {
 
   /**
    * Native directory picker — the same call `ClaudeCliSection` and
-   * `ProjectsPage` make. A cancelled dialog resolves `null` and changes
+   * `ProjectListMenu` make. A cancelled dialog resolves `null` and changes
    * nothing; a picker that cannot open is reported, not swallowed.
    *
    * One picker for both row kinds, so the device-wide and per-tenant boxes

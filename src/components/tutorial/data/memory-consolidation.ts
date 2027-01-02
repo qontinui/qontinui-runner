@@ -13,7 +13,7 @@ export const memoryConsolidationTutorial: Tutorial = {
   duration: "12 minutes",
   difficulty: "intermediate",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["memory", "consolidation", "decay", "mental-models", "informational"],
   prerequisites: ["observation-memory"],

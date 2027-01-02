@@ -17,7 +17,7 @@ export const blameAttributionTutorial: Tutorial = {
   duration: "12 minutes",
   difficulty: "advanced",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["blame", "verification", "convergence", "architecture", "advanced", "featured"],
   prerequisites: ["getting-started"],

@@ -19,8 +19,8 @@ describe("describeThrown", () => {
   });
 
   it("a status + body object serializes BOTH halves", () => {
-    expect(describeThrown({ status: 500, error: "list_overlapping_intents failed" }, "fb")).toBe(
-      "HTTP 500: list_overlapping_intents failed",
+    expect(describeThrown({ status: 500, error: "list_saved_projects failed" }, "fb")).toBe(
+      "HTTP 500: list_saved_projects failed",
     );
   });
 

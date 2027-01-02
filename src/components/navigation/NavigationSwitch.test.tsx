@@ -46,7 +46,6 @@ let root: Root;
 const onTabChange = vi.fn<NavigationSwitchViewProps["onTabChange"]>();
 const onProductModeChange = vi.fn();
 
-const DEFAULT_GROUPS = buildMoreGroups({ advanced: false, productMode: "ai" }, null);
 const ADVANCED_GROUPS = buildMoreGroups({ advanced: true, productMode: "ai" }, null);
 
 function render(props: Partial<NavigationSwitchViewProps> = {}) {
@@ -109,7 +108,7 @@ describe("the two buttons", () => {
   });
 
   it("carry a text label and open their page", () => {
-    render({ activeTab: "projects" });
+    render({ activeTab: "specs" });
     expect(byId("nav:terminal")!.textContent).toBe("Terminal");
     expect(byId("nav:settings")!.textContent).toBe("Settings");
     act(() => personClick(byId("nav:terminal")!));
@@ -121,13 +120,13 @@ describe("the two buttons", () => {
   });
 
   it.each(["mouse", "touch", "Enter", " "] as const)("know the operator by %s", (by) => {
-    render({ activeTab: "projects" });
+    render({ activeTab: "specs" });
     act(() => personClick(byId("nav:terminal")!, by));
     expect(onTabChange.mock.calls).toEqual([["terminal", "operator"]]);
   });
 
   it("take a click script makes for automation, also right after a person's", () => {
-    render({ activeTab: "projects" });
+    render({ activeTab: "specs" });
     act(() => personClick(byId("nav:settings")!));
     act(() => byId("nav:terminal")!.click());
     expect(onTabChange.mock.calls).toEqual([
@@ -137,13 +136,13 @@ describe("the two buttons", () => {
   });
 
   it("tell a registered UI Bridge action from the operator", () => {
-    render({ activeTab: "projects", moreGroups: DEFAULT_GROUPS });
+    render({ activeTab: "specs", moreGroups: ADVANCED_GROUPS });
     openMore();
-    for (const id of ["terminal", "settings", "help"]) act(() => bridged.get(id)!());
+    for (const id of ["terminal", "settings", "specs"]) act(() => bridged.get(id)!());
     expect(onTabChange.mock.calls).toEqual([
       ["terminal", "automation"],
       ["settings", "automation"],
-      ["help", "automation"],
+      ["specs", "automation"],
     ]);
   });
 
@@ -206,32 +205,32 @@ describe("the More button", () => {
   });
 
   it("opens from the keyboard into a menu of named groups", () => {
-    render({ activeTab: "productivity", moreGroups: DEFAULT_GROUPS });
+    render({ activeTab: "specs", moreGroups: ADVANCED_GROUPS });
     expect(more()!.getAttribute("aria-haspopup")).toBe("menu");
     openMore();
     expect(more()!.getAttribute("aria-expanded")).toBe("true");
     const menu = document.querySelector('[role="menu"]')!;
     const groups = [...menu.querySelectorAll('[role="group"]')];
     expect(groups.map((g) => g.getAttribute("aria-label"))).toEqual(
-      DEFAULT_GROUPS.map((g) => g.label),
+      ADVANCED_GROUPS.map((g) => g.label),
     );
     expect(menu.contains(document.activeElement)).toBe(true);
-    const open = byId("nav:productivity")!;
+    const open = byId("nav:specs")!;
     expect(open.getAttribute("role")).toBe("menuitem");
-    expect(open.dataset.navItem).toBe("productivity");
+    expect(open.dataset.navItem).toBe("specs");
     expect(open.getAttribute("aria-current")).toBe("page");
   });
 
   it("opens the chosen page and closes", () => {
-    render({ moreGroups: DEFAULT_GROUPS });
+    render({ moreGroups: ADVANCED_GROUPS });
     openMore();
-    act(() => byId("nav:help")!.click());
-    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
+    act(() => byId("nav:specs")!.click());
+    expect(onTabChange.mock.calls).toEqual([["specs", "automation"]]);
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
   it("switches between AI Dev and Visual without closing", () => {
-    render({ moreGroups: DEFAULT_GROUPS, canSwitchMode: true });
+    render({ moreGroups: ADVANCED_GROUPS, canSwitchMode: true });
     openMore();
     expect(byId("nav:mode-ai")!.getAttribute("aria-checked")).toBe("true");
     act(() => byId("nav:mode-visual")!.click());
@@ -240,7 +239,7 @@ describe("the More button", () => {
   });
 
   it("offers no mode switch while visual automation is off", () => {
-    render({ moreGroups: DEFAULT_GROUPS });
+    render({ moreGroups: ADVANCED_GROUPS });
     openMore();
     expect(byId("nav:mode-visual")).toBeNull();
   });
@@ -252,42 +251,42 @@ describe("the More button", () => {
 });
 
 describe("who picked a page in More", () => {
-  const help = () => byId("nav:help")!;
+  const specs = () => byId("nav:specs")!;
   beforeEach(() => {
-    render({ moreGroups: DEFAULT_GROUPS });
+    render({ moreGroups: ADVANCED_GROUPS });
     openMore();
   });
 
   // Radix answers the key, and a drag released on the item, with `click()`.
   it.each(["Enter", " "])("a person with the key %j", (key) => {
-    act(() => void personKey(help(), key));
-    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+    act(() => void personKey(specs(), key));
+    expect(onTabChange.mock.calls).toEqual([["specs", "operator"]]);
   });
   it("a person releasing a drag on it", () => {
-    act(() => personDispatch(help(), new MouseEvent("pointerup", { bubbles: true })));
-    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+    act(() => personDispatch(specs(), new MouseEvent("pointerup", { bubbles: true })));
+    expect(onTabChange.mock.calls).toEqual([["specs", "operator"]]);
   });
   it("a person clicking it", () => {
-    act(() => personClick(help()));
-    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+    act(() => personClick(specs()));
+    expect(onTabChange.mock.calls).toEqual([["specs", "operator"]]);
   });
   it("an agent pressing Enter on it", () => {
     act(
       () =>
-        void help().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
+        void specs().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
     );
-    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
+    expect(onTabChange.mock.calls).toEqual([["specs", "automation"]]);
   });
   it("an agent whose click lands while a person's key is being handled", () => {
     const sdk = globalThis as { __UI_BRIDGE_SDK_DISPATCH__?: { depth: number } };
     const during = () => {
       sdk.__UI_BRIDGE_SDK_DISPATCH__ = { depth: 1 };
-      help().click();
+      specs().click();
       delete sdk.__UI_BRIDGE_SDK_DISPATCH__;
     };
     host.addEventListener("keydown", during);
     act(() => void personKey(host, "x"));
-    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
+    expect(onTabChange.mock.calls).toEqual([["specs", "automation"]]);
   });
 });
 

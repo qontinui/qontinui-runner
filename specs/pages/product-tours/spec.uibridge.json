@@ -1015,70 +1015,6 @@
       "id": "pt-export-functionality",
       "name": "Tour Export",
       "source": "migrated"
-    },
-    {
-      "assertions": [
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 0 for state Help Tab Integration",
-          "enabled": true,
-          "id": "pt-help-tab-integration-elem-0",
-          "precondition": "User is on the Help > Product Tours sub-tab and no tours are saved",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "No tours generated yet"
-            },
-            "label": "Required element for Help Tab Integration",
-            "type": "search"
-          }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 1 for state Help Tab Integration",
-          "enabled": true,
-          "id": "pt-help-tab-integration-elem-1",
-          "precondition": "User is on the Help > Product Tours sub-tab and no tours are saved",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "Interactive tours that demonstrate features automatically"
-            },
-            "label": "Required element for Help Tab Integration",
-            "type": "search"
-          }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 2 for state Help Tab Integration",
-          "enabled": true,
-          "id": "pt-help-tab-integration-elem-2",
-          "precondition": "User is on the Help > Product Tours sub-tab and no tours are saved",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "role": "button",
-              "textContent": "Start Tour"
-            },
-            "label": "Required element for Help Tab Integration",
-            "type": "search"
-          }
-        }
-      ],
-      "category": "element-presence",
-      "description": "The Product Tours feature also appears as a sub-tab in the Help section of the runner, accessible at the 'Product Tours' tab (MapPin icon). This view reads from the same instanceStorage key and supports playback and export. It serves as a launcher for tours discovered elsewhere in the app.",
-      "id": "pt-help-tab-integration",
-      "name": "Help Tab Integration",
-      "source": "migrated"
     }
   ],
   "metadata": {
@@ -1333,21 +1269,6 @@
         "id": "pt-export-functionality",
         "isInitial": false,
         "name": "Tour Export",
-        "transitions": []
-      },
-      {
-        "description": "The Product Tours feature also appears as a sub-tab in the Help section of the runner, accessible at the 'Product Tours' tab (MapPin icon). This view reads from the same instanceStorage key and supports playback and export. It serves as a launcher for tours discovered elsewhere in the app.",
-        "elements": [
-          {
-            "textContent": "No tours generated yet"
-          },
-          {
-            "textContent": "Interactive tours that demonstrate features automatically"
-          }
-        ],
-        "id": "pt-help-tab-integration",
-        "isInitial": false,
-        "name": "Help Tab Integration",
         "transitions": []
       }
     ]

@@ -1,7 +1,6 @@
 export type LogSubTab = "general" | "image" | "actions";
 
 export type MainTabId =
-  | "projects"
   | "prompt-home"
   | "gui-automation"
   | "workflow-queue"
@@ -77,6 +76,7 @@ export type MainTabId =
   | "settings-resource-guard"
   | "settings-paths"
   | "accessibility-explorer"
+  | "settings-tutorials"
   | "settings-updates"
   | "orchestration-loop"
   | "image-quality-tests"
@@ -85,7 +85,6 @@ export type MainTabId =
   | "cost-control"
   | "evaluation"
   | "skills"
-  | "help"
   | "automation-health"
   | "activity-timeline"
   | "watchers"
@@ -102,12 +101,10 @@ export type MainTabId =
   | "dag-workflow-editor"
   | "project-explainer"
   | "wrappers"
-  | "productivity"
   | "regression"
   | "helper-tasks";
 
 const VALID_TAB_IDS: MainTabId[] = [
-  "projects",
   "prompt-home",
   "gui-automation",
   "workflow-queue",
@@ -183,6 +180,7 @@ const VALID_TAB_IDS: MainTabId[] = [
   "settings-resource-guard",
   "settings-paths",
   "accessibility-explorer",
+  "settings-tutorials",
   "settings-updates",
   "orchestration-loop",
   "image-quality-tests",
@@ -191,7 +189,6 @@ const VALID_TAB_IDS: MainTabId[] = [
   "cost-control",
   "evaluation",
   "skills",
-  "help",
   "automation-health",
   "activity-timeline",
   "watchers",
@@ -208,7 +205,6 @@ const VALID_TAB_IDS: MainTabId[] = [
   "dag-workflow-editor",
   "project-explainer",
   "wrappers",
-  "productivity",
   "regression",
   "helper-tasks",
 ];
@@ -225,7 +221,8 @@ const VALID_TAB_IDS: MainTabId[] = [
  * Changing this constant leaves existing installs on the tab they stored:
  * `resolveLandingTab` consults it only when nothing is stored, when the stored
  * value names no page, or when the page is hidden by the current disclosures.
- * A stored `projects` is moved here by `LEGACY_TAB_MIGRATIONS` below.
+ * A stored tab whose page was removed is moved here by `LEGACY_TAB_MIGRATIONS`
+ * below.
  *
  * Every fallback in the app routes through this constant rather than
  * hard-coding a tab id, so the landing page is one edit — the previous spread
@@ -243,7 +240,6 @@ export const DEFAULT_TAB_ID: MainTabId = "terminal";
  * have an entry here (the runtime test in `page.rs::tabs_list` asserts this).
  */
 export const TAB_LABELS: Record<MainTabId, string> = {
-  projects: "Projects",
   "prompt-home": "Home",
   "gui-automation": "Execute",
   "workflow-queue": "Workflow Queue",
@@ -319,6 +315,7 @@ export const TAB_LABELS: Record<MainTabId, string> = {
   "settings-resource-guard": "Resource Guard Settings",
   "settings-paths": "Paths Settings",
   "accessibility-explorer": "Accessibility Explorer",
+  "settings-tutorials": "Tutorials",
   "settings-updates": "Updates Settings",
   "orchestration-loop": "Orchestration Loop",
   "image-quality-tests": "Image Quality Tests",
@@ -327,7 +324,6 @@ export const TAB_LABELS: Record<MainTabId, string> = {
   "cost-control": "Cost Control",
   evaluation: "Evaluation",
   skills: "Skills",
-  help: "Help",
   "automation-health": "Automation Health",
   "activity-timeline": "Activity Timeline",
   watchers: "Watchers",
@@ -344,7 +340,6 @@ export const TAB_LABELS: Record<MainTabId, string> = {
   "dag-workflow-editor": "DAG Workflow Editor",
   "project-explainer": "Project Explainer",
   wrappers: "Wrappers",
-  productivity: "Productivity",
   regression: "Regression",
   "helper-tasks": "Helper Tasks",
 };
@@ -358,7 +353,7 @@ export const TAB_LABELS: Record<MainTabId, string> = {
  *   - "settings": settings panel sub-tabs
  *   - "build":    workflow / spec / state-machine builders
  *   - "config":   configuration tabs (log sources, findings, hooks, triggers, tasks)
- *   - "system":   everything else (help, skills, analytics, debugging views, …)
+ *   - "system":   everything else (skills, analytics, debugging views, …)
  */
 export type TabSection = "nav" | "run" | "monitor" | "settings" | "build" | "config" | "system";
 
@@ -368,7 +363,6 @@ export type TabSection = "nav" | "run" | "monitor" | "settings" | "build" | "con
  * infer them. Everything not in this set falls through to the prefix rule.
  */
 const NAV_TAB_IDS: ReadonlySet<MainTabId> = new Set<MainTabId>([
-  "projects",
   "prompt-home",
   "gui-automation",
   "workflow-queue",
@@ -379,7 +373,6 @@ const NAV_TAB_IDS: ReadonlySet<MainTabId> = new Set<MainTabId>([
   "processes",
   "terminal",
   "wrappers",
-  "productivity",
   "regression",
   "helper-tasks",
 ]);
@@ -494,9 +487,12 @@ const LEGACY_TAB_MIGRATIONS: Record<string, MainTabId> = {
   "live-page-generator": "unified-workflow-builder",
   "spec-discovery": "unified-workflow-builder",
   "page-sweep": "unified-workflow-builder",
-  // The app used to open on Projects: installs that stored it move with the
-  // landing tab.
+  // Pages that were removed: an install that stored one opens on the Terminal,
+  // and so does an old link to one.
   projects: "terminal",
+  productivity: "terminal",
+  "productivity-knowledge": "terminal",
+  help: "terminal",
   "run-plan": "terminal",
   logs: "run-recap",
   "run-dashboard": "run-recap",

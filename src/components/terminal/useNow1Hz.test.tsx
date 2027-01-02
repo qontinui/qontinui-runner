@@ -200,9 +200,7 @@ describe("singleton fan-out — N consumers under one provider", () => {
     const provider = new ProviderModel();
     provider.mount();
 
-    // Three consumers (matching the actual count today: HoldingLockBanner,
-    // WaitingLockBanner, FileActivityPanel). Each reads from the
-    // provider's broadcast.
+    // Three consumers, each reading from the provider's broadcast.
     const readers = [() => provider.nowMs, () => provider.nowMs, () => provider.nowMs];
 
     vi.advanceTimersByTime(1000);

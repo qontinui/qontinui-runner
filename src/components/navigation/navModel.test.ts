@@ -25,9 +25,16 @@ const devMode = isDevelopmentMode();
 afterEach(() => setDevelopmentMode(devMode));
 
 describe("buildMoreGroups", () => {
-  it("keeps Projects, Productivity and Help reachable with every disclosure off", () => {
+  it("lists nothing with every disclosure off", () => {
     setDevelopmentMode(false);
-    expect(ids(buildMoreGroups(DEFAULT, "terminal"))).toEqual(["projects", "productivity", "help"]);
+    expect(buildMoreGroups(DEFAULT, "terminal")).toEqual([]);
+  });
+
+  it("never lists a removed page the shared registry still has", () => {
+    for (const nav of [DEFAULT, ADVANCED, VISUAL]) {
+      const listed = ids(buildMoreGroups(nav, null));
+      for (const gone of ["projects", "productivity", "help"]) expect(listed).not.toContain(gone);
+    }
   });
 
   it("never lists the pages that have a button of their own", () => {

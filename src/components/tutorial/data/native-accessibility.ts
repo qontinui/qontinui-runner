@@ -16,7 +16,7 @@ export const nativeAccessibilityTutorial: Tutorial = {
   duration: "8 minutes",
   difficulty: "intermediate",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["accessibility", "native", "UIA", "AT-SPI", "automation", "featured", "architecture"],
   prerequisites: ["getting-started"],

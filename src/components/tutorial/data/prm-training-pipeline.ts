@@ -18,7 +18,7 @@ export const prmTrainingPipelineTutorial: Tutorial = {
   duration: "15 minutes",
   difficulty: "advanced",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["prm", "training", "architecture", "evaluation", "machine-learning", "featured"],
   prerequisites: ["getting-started"],

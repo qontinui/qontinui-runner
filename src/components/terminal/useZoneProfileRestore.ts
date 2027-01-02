@@ -18,7 +18,7 @@
  * picker refetches on it.
  *
  * A window `CustomEvent` bridge is also registered so a caller OUTSIDE the
- * terminal provider tree (the Projects page, which cannot call
+ * terminal provider tree (`useProjectPageActivation`, which cannot call
  * `useTerminalSession()`) can trigger a restore. This mirrors the existing
  * `terminal-open-page` idiom in `useTerminalPages` rather than prop-drilling a
  * restore function up through `App`.
@@ -144,8 +144,8 @@ export function useZoneProfileRestore(
 }
 
 /**
- * Fire-and-forget restore request from outside the terminal tree (e.g. the
- * Projects page's activation flow). Never throws and never blocks — an
+ * Fire-and-forget restore request from outside the terminal tree (a
+ * project's activation). Never throws and never blocks — an
  * activation must not depend on the terminal tree being mounted.
  *
  * The request is QUEUED as well as dispatched: when the target page's tree is

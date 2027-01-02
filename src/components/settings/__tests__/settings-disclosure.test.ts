@@ -70,6 +70,7 @@ describe("settings sub-nav disclosure gating", () => {
       "security",
       "lock-yield",
       "advanced",
+      "tutorials",
       "updates",
     ]);
   });
@@ -185,7 +186,7 @@ describe("the landing decision agrees with the Settings sub-nav", () => {
   });
 
   it("never hides a non-settings nav item", () => {
-    for (const id of ["terminal", "runs", "productivity", "help", "settings"]) {
+    for (const id of ["terminal", "runs", "settings"]) {
       expect(isSettingsNavItemVisible(id, NONE)).toBe(true);
     }
   });

@@ -980,69 +980,6 @@
                        "provenance":  {
                                           "source":  "migrated"
                                       }
-                   },
-                   {
-                       "id":  "pt-help-tab-integration",
-                       "name":  "Help Tab Integration",
-                       "assertions":  [
-                                          {
-                                              "id":  "pt-help-tab-integration-elem-0",
-                                              "description":  "Required element 0 for state Help Tab Integration",
-                                              "category":  "element-presence",
-                                              "severity":  "critical",
-                                              "assertionType":  "exists",
-                                              "target":  {
-                                                             "type":  "search",
-                                                             "criteria":  {
-                                                                              "text":  "No tours generated yet"
-                                                                          },
-                                                             "label":  "Required element for Help Tab Integration"
-                                                         },
-                                              "source":  "migrated",
-                                              "reviewed":  false,
-                                              "enabled":  true
-                                          },
-                                          {
-                                              "id":  "pt-help-tab-integration-elem-1",
-                                              "description":  "Required element 1 for state Help Tab Integration",
-                                              "category":  "element-presence",
-                                              "severity":  "critical",
-                                              "assertionType":  "exists",
-                                              "target":  {
-                                                             "type":  "search",
-                                                             "criteria":  {
-                                                                              "text":  "Interactive tours that demonstrate features automatically"
-                                                                          },
-                                                             "label":  "Required element for Help Tab Integration"
-                                                         },
-                                              "source":  "migrated",
-                                              "reviewed":  false,
-                                              "enabled":  true
-                                          },
-                                          {
-                                              "id":  "pt-help-tab-integration-elem-2",
-                                              "description":  "Required element 2 for state Help Tab Integration",
-                                              "category":  "element-presence",
-                                              "severity":  "critical",
-                                              "assertionType":  "exists",
-                                              "target":  {
-                                                             "type":  "search",
-                                                             "criteria":  {
-                                                                              "role":  "button",
-                                                                              "text":  "Start Tour"
-                                                                          },
-                                                             "label":  "Required element for Help Tab Integration"
-                                                         },
-                                              "source":  "migrated",
-                                              "reviewed":  false,
-                                              "enabled":  true
-                                          }
-                                      ],
-                       "description":  "The Product Tours feature also appears as a sub-tab in the Help section of the runner, accessible at the \u0027Product Tours\u0027 tab (MapPin icon). This view reads from the same instanceStorage key and supports playback and export. It serves as a launcher for tours discovered elsewhere in the app.",
-                       "precondition":  "User is on the Help \u003e Product Tours sub-tab and no tours are saved",
-                       "provenance":  {
-                                          "source":  "migrated"
-                                      }
                    }
                ],
     "transitions":  [

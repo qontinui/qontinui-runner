@@ -44,7 +44,7 @@ describe("navigate_tab", () => {
   const to = (tab: string) => ({ type: "navigate_tab", params: { tab } });
 
   it("is refused in a bound window, except to the Terminal", async () => {
-    expect(await useRequest(useControlEvents, BOUND, to("help"))).toMatchObject({
+    expect(await useRequest(useControlEvents, BOUND, to("specs"))).toMatchObject({
       success: false,
       error: expect.stringContaining("bound to a terminal page"),
     });
@@ -55,14 +55,14 @@ describe("navigate_tab", () => {
   });
 
   it("is carried out in any other window", async () => {
-    expect(await useRequest(useControlEvents, "", to("help"))).toMatchObject({ success: true });
+    expect(await useRequest(useControlEvents, "", to("specs"))).toMatchObject({ success: true });
     expect(setTab).toHaveBeenCalledTimes(1);
   });
 
   it("opens the page with the id asked for, not where a stored id is moved to", async () => {
-    expect(await useRequest(useControlEvents, "", to("projects"))).toMatchObject({
+    expect(await useRequest(useControlEvents, "", to("check-builder"))).toMatchObject({
       success: true,
-      data: { navigatedTo: "projects" },
+      data: { navigatedTo: "check-builder" },
     });
   });
 
@@ -79,14 +79,14 @@ describe("tab_activate", () => {
   const to = (tabId: string) => ({ type: "tab_activate", params: { tabId } });
 
   it("is refused in a bound window", async () => {
-    expect(await useRequest(usePageEvents, BOUND, to("help"))).toMatchObject({
+    expect(await useRequest(usePageEvents, BOUND, to("specs"))).toMatchObject({
       data: { error: "window_bound_to_page" },
     });
     expect(setTab).not.toHaveBeenCalled();
   });
 
   it("is carried out in any other window", async () => {
-    const response = await useRequest(usePageEvents, "", to("help"));
+    const response = await useRequest(usePageEvents, "", to("specs"));
     expect(JSON.stringify(response)).not.toContain("window_bound_to_page");
     expect(setTab).toHaveBeenCalledTimes(1);
   });

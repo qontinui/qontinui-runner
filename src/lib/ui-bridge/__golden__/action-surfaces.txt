@@ -4,9 +4,9 @@
 #   pnpm exec vitest run src/lib/ui-bridge/actionSurfaces.enforcement.test.ts
 # after setting UPDATE_ACTION_SURFACE_GOLDEN=1.
 #
-# total: 221
-#   guarded: 52
-#   literal: 67
+# total: 212
+#   guarded: 53
+#   literal: 57
 #   registry: 44
 #   delegated: 10
 #   builtin: 15
@@ -41,22 +41,13 @@ src/components/llm-observability/ScriptedOutputPanel.tsx	builtin	element	click	s
 src/components/process-manager/ProcessManagerTab.tsx	literal	component	start-process	schema=no	arity=0	effect=destructive
 src/components/process-manager/ProcessManagerTab.tsx	literal	component	stop-process	schema=no	arity=0	effect=destructive
 src/components/process-manager/ProcessManagerTab.tsx	literal	component	restart-process	schema=no	arity=0	effect=destructive
-src/components/projects/ProjectCard.tsx	literal	component	open	schema=no	arity=0	effect=destructive
-src/components/projects/ProjectCard.tsx	literal	component	work-on-it	schema=no	arity=0	effect=write
-src/components/projects/ProjectCard.tsx	literal	component	show-detail	schema=no	arity=0	effect=read
-src/components/projects/ProjectCard.tsx	literal	component	fix-this	schema=no	arity=0	effect=destructive
-src/components/projects/ProjectCard.tsx	literal	component	toggle-pin	schema=no	arity=0	effect=write
-src/components/projects/ProjectDetail.tsx	literal	component	back	schema=no	arity=0	effect=read
-src/components/projects/ProjectDetail.tsx	literal	component	open	schema=no	arity=0	effect=destructive
-src/components/projects/ProjectDetail.tsx	literal	component	work-on-it	schema=no	arity=0	effect=write
-src/components/projects/ProjectEmptyState.tsx	literal	component	choose-folder	schema=no	arity=0	effect=write
-src/components/projects/ProjectsPage.tsx	literal	component	find-on-disk	schema=no	arity=0	effect=write
-src/components/projects/ProjectsPage.tsx	literal	component	refresh	schema=no	arity=0	effect=read
 src/components/settings/AiSettings.tsx	guarded	component	set-runner-manages-cli-updates	schema=yes	arity=-	effect=write
 src/components/settings/Settings.tsx	literal	component	save	schema=no	arity=0	effect=write
 src/components/settings/Settings.tsx	literal	component	reset	schema=no	arity=0	effect=write
 src/components/settings/Settings.tsx	guarded	component	switch-tab	schema=yes	arity=-	effect=write
 src/components/settings/Settings.tsx	literal	component	list-tabs	schema=no	arity=0	effect=read
+src/components/settings/TutorialsSettings.tsx	literal	component	list-tutorials	schema=no	arity=0	effect=read
+src/components/settings/TutorialsSettings.tsx	guarded	component	start-tutorial	schema=yes	arity=-	effect=write
 src/components/terminal/CommandBar.selection.test.ts	fixture	free	-	schema=no	arity=0	effect=-
 src/components/terminal/ProjectListMenu.tsx	guarded	component	open	schema=yes	arity=-	effect=write
 src/components/terminal/ProjectListMenu.tsx	guarded	component	remove	schema=yes	arity=-	effect=destructive

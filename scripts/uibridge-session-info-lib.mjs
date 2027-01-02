@@ -931,7 +931,7 @@ export function providerReadyIn(tail) {
  *
  * The SDK answers `visibilityReason: "no-layout"` for a zero-area rect —
  * which is what every terminal element reads while the runner shows another
- * page (it lands on Projects). An arm whose subject is not laid out has read
+ * page (it reopens the one it was left on). An arm whose subject is not laid out has read
  * the wrong page, so its verdict is UNKNOWN, never PASS or FAIL.
  *
  * - `{laidOut:false}` — `state.visibilityReason === "no-layout"`, or a rect

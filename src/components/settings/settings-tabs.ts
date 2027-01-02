@@ -58,6 +58,7 @@ export type SettingsTab =
   | "lock-yield"
   | "resource-guard"
   | "advanced"
+  | "tutorials"
   | "updates";
 
 /**
@@ -170,6 +171,7 @@ export const SETTINGS_TABS: readonly SettingsTabDef[] = [
   { id: "security", label: "Security" },
   { id: "lock-yield", label: "Lock-yield Policy" },
   { id: "advanced", label: "Debug" },
+  { id: "tutorials", label: "Tutorials" },
   { id: "updates", label: "Updates" },
 ];
 
@@ -303,6 +305,7 @@ export const SETTINGS_SUB_TAB_TO_MAIN_TAB = {
   "lock-yield": "settings-lock-yield",
   "resource-guard": "settings-resource-guard",
   advanced: "settings-debug",
+  tutorials: "settings-tutorials",
   updates: "settings-updates",
 } as const satisfies Record<SettingsTab, MainTabId>;
 

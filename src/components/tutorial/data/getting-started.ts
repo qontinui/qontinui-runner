@@ -128,9 +128,9 @@ You can stop execution at any time.`,
 2. Build a workflow in the Workflow Builder
 3. Run it from the Dashboard and watch the AI work
 
-Check the **Help** tab for more tutorials, troubleshooting tips, and documentation links.`,
+Open **Settings → Tutorials** for more tutorials.`,
       tips: [
-        "The Help tab has interactive tutorials for each feature",
+        "Settings → Tutorials has interactive tutorials for each feature",
         "Visit github.com/qontinui/qontinui-runner for documentation",
       ],
       estimatedDuration: 1,

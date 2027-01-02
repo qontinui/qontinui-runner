@@ -43,7 +43,6 @@ import {
   PlaywrightTestsPage,
 } from "@/components/library";
 import { StepBuildersPage } from "@/components/StepBuildersPage";
-import { HelpTab } from "@/components/HelpTab";
 import { KnowledgeExplorerPage } from "@/components/knowledge-acquisition";
 import { SchedulerTab } from "@/components/scheduler";
 import { TriggersTab } from "@/components/triggers";
@@ -52,7 +51,6 @@ import { ActiveDashboardPage } from "@/components/active-dashboard";
 import { HistoryTab } from "@/components/HistoryTab";
 import { ExecuteTab } from "@/components/ExecuteTab";
 import { WorkflowQueueTab } from "@/components/workflow-queue";
-import { ProductivityPage } from "@/components/productivity";
 import { ExecutionReport } from "@/components/findings";
 import { StateExplorerTab } from "@/components/state-explorer";
 import { TestResultsTab } from "@/components/test-results";
@@ -152,7 +150,6 @@ const ProjectExplainerPage = lazy(() =>
     default: m.ProjectExplainerPage,
   })),
 );
-const ProjectsPage = lazy(() => import("../projects").then((m) => ({ default: m.ProjectsPage })));
 
 /** Register the active page with UI Bridge for AI discoverability */
 function PageRegistration({
@@ -318,8 +315,6 @@ function LogsPanel({
 export interface TabContentProps {
   activeTab: MainTabId;
   setActiveTab: (tab: MainTabId) => void;
-  /** Show the Terminal on the project the operator just opened. */
-  onProjectOpened: () => void;
   /**
    * Only the identity-stable log ACTIONS are threaded through. The reactive
    * slices (`logs`, `imageLogs`, `aiOutputLogs`, their counts and the level
@@ -357,7 +352,6 @@ export interface TabContentProps {
 export function TabContent({
   activeTab,
   setActiveTab,
-  onProjectOpened,
   addLog,
   uiState,
   modalState,
@@ -455,32 +449,6 @@ export function TabContent({
             description="Queue and manage multiple workflow executions"
           />
           <WorkflowQueueTab onNavigateToActive={() => setActiveTab("active")} onLog={addLog} />
-        </div>
-      );
-
-    case "projects":
-      return (
-        <div data-page-id="projects" className="h-full overflow-hidden">
-          <PageRegistration
-            id="projects"
-            name="Projects"
-            description="What you're building, and what state each project is in"
-          />
-          <Suspense fallback={<LazyFallback />}>
-            <ProjectsPage onNavigateToTerminal={onProjectOpened} />
-          </Suspense>
-        </div>
-      );
-
-    case "productivity":
-      return (
-        <div data-page-id="productivity" className="h-full flex flex-col">
-          <PageRegistration
-            id="productivity"
-            name="Productivity"
-            description="Knowledge browser, file activity, and overlapping agent intents"
-          />
-          <ProductivityPage />
         </div>
       );
 
@@ -1245,20 +1213,6 @@ export function TabContent({
           <Suspense fallback={<LazyFallback />}>
             <MemorySearchPanel />
           </Suspense>
-        </div>
-      );
-
-    case "help":
-      return (
-        <div data-page-id="help" className="h-full flex flex-col">
-          <PageRegistration
-            id="help"
-            name="Help"
-            description="Tutorials, documentation, and getting started guides"
-          />
-          <ErrorBoundary componentName="HelpTab">
-            <HelpTab />
-          </ErrorBoundary>
         </div>
       );
 

@@ -16,7 +16,7 @@ export const temporalMemoryRetrievalTutorial: Tutorial = {
   duration: "14 minutes",
   difficulty: "advanced",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "AI Features",
   tags: [
     "featured",

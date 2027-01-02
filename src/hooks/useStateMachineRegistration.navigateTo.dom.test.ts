@@ -32,23 +32,23 @@ afterEach(() => {
 it("waits until the page is shown", async () => {
   navigateHandler.mockReturnValue(true);
   const done = vi.fn();
-  const navigation = adapter.navigateTo("page-help").then(done);
+  const navigation = adapter.navigateTo("page-specs").then(done);
   await vi.advanceTimersByTimeAsync(200);
   expect(done).not.toHaveBeenCalled();
-  main.setAttribute("data-shown-tab", "help");
+  main.setAttribute("data-shown-tab", "specs");
   await vi.advanceTimersByTimeAsync(50);
   await navigation;
-  expect(done).toHaveBeenCalledWith(expect.objectContaining({ navigatedTo: "page-help" }));
+  expect(done).toHaveBeenCalledWith(expect.objectContaining({ navigatedTo: "page-specs" }));
 });
 
 it("fails in a window that does not navigate", async () => {
   navigateHandler.mockReturnValue(false);
-  await expect(adapter.navigateTo("page-help")).rejects.toThrow("bound to a terminal page");
+  await expect(adapter.navigateTo("page-specs")).rejects.toThrow("bound to a terminal page");
 });
 
 it("fails when the page never appears", async () => {
   navigateHandler.mockReturnValue(true);
-  const failed = expect(adapter.navigateTo("page-help")).rejects.toThrow("did not appear");
+  const failed = expect(adapter.navigateTo("page-specs")).rejects.toThrow("did not appear");
   await vi.advanceTimersByTimeAsync(6000);
   await failed;
 });

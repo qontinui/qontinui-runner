@@ -6,8 +6,7 @@
  *   - `modal` (default) — rendered as a centred modal over the app, with
  *     a backdrop. Triggered globally via `Ctrl+Shift+E` (`GlobalKnowledgeBrowser`
  *     in `App.tsx` mounts the single copy).
- *   - `inline` — always-mounted full-height panel, one of the three the
- *     Productivity page stacks. No backdrop, no close button.
+ *   - `inline` — always-mounted full-height panel. No backdrop, no close button.
  *
  * v1 supports FTS-only search (per plan §6 Knowledge Browser). Vector
  * search is exposed via the PG layer for advanced callers but is not
@@ -26,8 +25,7 @@ import { describeThrown } from "@/lib/utils";
 export interface KnowledgeBrowserProps {
   /**
    * `modal` overlays the page with a backdrop and a centred dialog.
-   * `inline` renders flush as a full-height panel (the Productivity page's
-   * Knowledge panel). Defaults to `modal`.
+   * `inline` renders flush as a full-height panel. Defaults to `modal`.
    */
   mode?: "modal" | "inline";
   /**

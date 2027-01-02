@@ -11,8 +11,8 @@
  *
  * The CANONICAL normalizer for this project is Rust's
  * `src-tauri/src/commands/saved_projects.rs::normalize_path` — it is the one
- * the server-side prefix joins (`ProjectSnapshot`) run through, and per the
- * projects-dashboard plan §4 it is being extended with full case folding, MSYS
+ * saved projects are matched by, and per the projects-dashboard plan §4 it is
+ * being extended with full case folding, MSYS
  * `/d/` rewriting and `subst` alias resolution. This TS helper deliberately
  * implements only the subset that is reproducible in the webview (separator
  * direction, trailing separators, case) and MUST NOT grow a second, divergent

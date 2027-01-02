@@ -12,7 +12,7 @@ export const observationMemoryTutorial: Tutorial = {
   duration: "12 minutes",
   difficulty: "intermediate",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "AI Features",
   tags: ["featured", "observations", "memory", "engram", "knowledge", "feedback"],
   prerequisites: ["getting-started"],

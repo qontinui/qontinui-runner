@@ -67,7 +67,6 @@ export interface UseSavedProjectsResult {
   addProject: (project: SavedProject) => Promise<void>;
   /** Keyed by `SavedProject.id` — a project's path can move, its id cannot. */
   removeProject: (id: string) => Promise<void>;
-  saveAll: (projects: SavedProject[]) => Promise<void>;
 }
 
 /** The persisted list as it is now. Throws when it cannot be read. */
@@ -106,8 +105,8 @@ function isTauriAvailable(): boolean {
  * Hook that wraps the saved-projects persistence store.
  *
  * - Calls `list_saved_projects` on mount and on every `refresh()`.
- * - `addProject` / `removeProject` / `saveAll` invoke the corresponding
- *   Rust commands, then call `refresh()` so the returned list stays in sync.
+ * - `addProject` / `removeProject` invoke the corresponding Rust commands,
+ *   then call `refresh()` so the returned list stays in sync.
  * - If the Tauri runtime is unavailable, returns an empty list and logs a
  *   warning rather than throwing.
  */
@@ -184,25 +183,6 @@ export function useSavedProjects(): UseSavedProjectsResult {
     [refresh],
   );
 
-  const saveAll = useCallback(
-    async (next: SavedProject[]) => {
-      if (!isTauriAvailable()) {
-        log.warn("Tauri runtime not available; cannot save projects");
-        return;
-      }
-      try {
-        await invoke<void>("save_saved_projects", { projects: next });
-      } catch (err) {
-        const msg = describeThrown(err, "Failed to save saved projects");
-        log.error("Failed to save saved projects", msg);
-        setError(msg);
-        throw err;
-      }
-      await refresh();
-    },
-    [refresh],
-  );
-
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- initial load of persisted projects on mount
     void refresh();
@@ -215,6 +195,5 @@ export function useSavedProjects(): UseSavedProjectsResult {
     refresh,
     addProject,
     removeProject,
-    saveAll,
   };
 }

@@ -10,8 +10,8 @@
  * missing caller.
  *
  * It is mounted in `App.tsx`, beside `useTerminalPages()`, because that is
- * where the page roster lives — the Projects page is a sibling tab and must
- * not reach into the terminal tree (`activeProject.ts` states that contract).
+ * where the page roster lives — a surface that opens a project must not reach
+ * into the terminal tree (`activeProject.ts` states that contract).
  * Activation therefore travels as the `project-activated` window event, the
  * same idiom as `terminal-open-page` and `navigate-to-active`.
  *
@@ -58,10 +58,9 @@ function cleanOptional(v: string | null | undefined): string | undefined {
  * to bind.
  *
  * `sessionBindings` is the id this session already resolved for a project. It
- * exists because the hint is built from the Projects page's IN-MEMORY project
- * list, which does not re-read `settings.json` after we persist a freshly
- * minted binding: without this fallback, a second "Work on it" click on a
- * project that had no page would mint a SECOND page. The hint still wins when
+ * exists because the hint can be built from a project list read before we
+ * persisted a freshly minted binding: without this fallback, opening a project
+ * that had no page a second time would mint a SECOND page. The hint still wins when
  * it carries an id, because a populated `terminalPageId` came from an actual
  * `list_saved_projects` read and is therefore the authoritative persisted
  * value.

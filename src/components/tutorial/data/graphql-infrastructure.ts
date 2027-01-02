@@ -17,7 +17,7 @@ export const graphqlInfrastructureTutorial: Tutorial = {
   duration: "15 minutes",
   difficulty: "advanced",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Architecture",
   tags: ["graphql", "architecture", "subscriptions", "apollo", "real-time", "advanced"],
   prerequisites: ["getting-started"],

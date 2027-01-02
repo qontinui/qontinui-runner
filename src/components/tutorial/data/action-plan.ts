@@ -16,7 +16,7 @@ export const actionPlanTutorial: Tutorial = {
   duration: "12 minutes",
   difficulty: "intermediate",
   mode: "contextual",
-  focusPage: "help",
+  focusPage: "settings-tutorials",
   category: "Integration",
   tags: ["featured", "api", "automation", "integration", "skyvern"],
   prerequisites: ["getting-started"],
