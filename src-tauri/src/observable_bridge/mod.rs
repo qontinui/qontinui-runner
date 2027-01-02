@@ -69,7 +69,7 @@ pub fn global_registry() -> &'static [Arc<dyn RunnerObservableBridge>] {
 ///
 /// Storing a **function** rather than a `bool` is the whole point. The
 /// closure re-reads settings on every invocation, so the flag stays
-/// hot-swappable — edit `settings.json` and the next session honours it,
+/// hot-swappable — edit `settings.json` and the next report honours it,
 /// with no runner restart. A cached `bool` would silently turn this back
 /// into the startup-read control the plan rejected, and this fleet never
 /// restarts runners, so that control could never be exercised.

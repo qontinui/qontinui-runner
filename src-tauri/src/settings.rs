@@ -607,11 +607,11 @@ pub struct AiSettings {
     /// regex extractor is always on regardless of this flag.
     #[serde(default = "default_ai_path_prediction_enabled")]
     pub ai_path_prediction_enabled: bool,
-    /// Federate git ops (branch/commit/push/rebase) to coord's
+    /// Federate a session's git ops (branch/commit/push/rebase) to coord's
     /// `/coord/git-ops/record` feed. Default ON.
     ///
-    /// Scoped to the `git_op` category ONLY, and read at DISPATCH time in
-    /// `GitOpBridge::start_watching` — never at the shared
+    /// Scoped to the `git_op` category ONLY, and read in `GitOpBridge` when a
+    /// session starts and before each report — never at the shared
     /// `build_federation_ctx` layer, and never once at startup.
     ///
     /// Both halves of that are deliberate. Gating the shared context layer is

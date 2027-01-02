@@ -4213,7 +4213,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // calls back through this closure instead.
                 //
                 // Registration happens once; the RESOLUTION happens per
-                // session, because this closure re-reads settings on every
+                // report, because this closure re-reads settings on every
                 // call. That is what keeps the flag flippable without a
                 // runner restart — this fleet never restarts runners, so a
                 // value cached here would make the switch inoperable.

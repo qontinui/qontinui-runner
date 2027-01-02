@@ -115,19 +115,26 @@ impl GitOpBridge {
 
     /// Emit one detected op to coord, best-effort (log-and-continue —
     /// never blocks/panics the session). Resolves repo from working_dir.
-    async fn emit(&self, op: GitOp, ctx: &SessionContext) {
+    /// `true` when coord took it.
+    async fn emit(&self, op: GitOp, ctx: &SessionContext) -> bool {
+        // Every report of a session passes here, so the switch is asked here as
+        // well: a watcher outlives an "off", and the last report needs none.
+        if !super::git_op_federation_enabled() {
+            debug!("observable_bridge::git_op::emit: git_op_federation_enabled=false; dropping op");
+            return false;
+        }
         let token = match self.device_token() {
             Some(t) if !t.is_empty() => t,
             _ => {
                 debug!("observable_bridge::git_op::emit: no device token; dropping op");
-                return;
+                return false;
             }
         };
         let base = match crate::profiles::connected_coord_base() {
             Some(b) => b,
             None => {
                 debug!("observable_bridge::git_op::emit: runner is isolated; dropping op");
-                return;
+                return false;
             }
         };
         let git_dir = ctx.working_dir.join(".git");
@@ -149,8 +156,10 @@ impl GitOpBridge {
                 "observable_bridge::git_op::emit record {} failed: {e}",
                 op.op_kind
             );
+            false
         } else {
             debug!("observable_bridge::git_op::emit recorded {}", op.op_kind);
+            true
         }
     }
 }
@@ -881,7 +890,9 @@ impl RunnerObservableBridge for GitOpBridge {
         // never restarts runners (`production-and-cost` `runner-lifecycle`);
         // a startup-read flag would be a control nobody could actually
         // operate. The resolver re-reads settings on every call, so editing
-        // `settings.json` takes effect on the next session with no restart.
+        // `settings.json` takes effect with no restart, at the next report
+        // (`emit` asks again). A session that begins under an "off" gets no
+        // watcher: after an "on" only its end is reported.
         //
         // Deliberately NOT gating `build_federation_ctx` or the registry:
         // both are shared by every observable bridge, and gating a shared
@@ -1035,12 +1046,11 @@ impl RunnerObservableBridge for GitOpBridge {
                 message: None,
                 metadata: Some(serde_json::json!({ "terminal": true })),
             };
-            self.emit(op, ctx).await;
-            report.pushed = 1;
+            report.pushed = u32::from(self.emit(op, ctx).await);
         }
 
         info!(
-            "observable_bridge::git_op::reconcile: emitted terminal anchor (pushed={})",
+            "observable_bridge::git_op::reconcile: terminal anchor (pushed={})",
             report.pushed
         );
         Ok(report)
@@ -1050,6 +1060,81 @@ impl RunnerObservableBridge for GitOpBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// The user's switch in these tests, in place of `settings.json`.
+    static GIT_REPORTS: AtomicBool = AtomicBool::new(true);
+
+    /// A bridge, a session in a repository of its own, and a coord that counts
+    /// the reports it gets. The fixture's computer is signed in and connected.
+    async fn reporting(
+        amb: &crate::test_env::IsolatedAmbient,
+    ) -> (GitOpBridge, SessionContext, Arc<AtomicUsize>) {
+        super::super::init_git_op_enabled_provider(Box::new(|| GIT_REPORTS.load(Ordering::SeqCst)));
+        let reports = Arc::new(AtomicUsize::new(0));
+        let counter = reports.clone();
+        let app = axum::Router::new().route(
+            "/coord/git-ops/record",
+            axum::routing::post(move || async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        std::env::set_var("COORD_HTTP_URL", base);
+        crate::auth::AuthManager::new()
+            .store_tokens("a.device.token", "refresh")
+            .unwrap();
+
+        let working_dir = amb.dir().join("repo");
+        std::fs::create_dir_all(working_dir.join(".git/hooks")).unwrap();
+        std::fs::write(working_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let ctx = SessionContext {
+            tenant_id: Uuid::new_v4(),
+            device_id: Uuid::new_v4(),
+            account_name: "fixture".to_string(),
+            working_dir,
+            session_id: Uuid::new_v4(),
+        };
+        // No proxy, so an ambient `HTTP_PROXY` cannot reroute the reports.
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let bridge = GitOpBridge {
+            http,
+            ..GitOpBridge::new().unwrap()
+        };
+        (bridge, ctx, reports)
+    }
+
+    fn a_commit() -> GitOp {
+        GitOp {
+            op_kind: "commit".to_string(),
+            sha: None,
+            branch: None,
+            message: Some("a commit".to_string()),
+            metadata: None,
+        }
+    }
+
+    /// With git reports switched off the end of a session is not reported, and
+    /// neither is what a watcher still sees that was started before the "off".
+    #[tokio::test]
+    async fn no_git_report_leaves_after_the_user_switched_them_off() {
+        let amb = crate::test_env::isolated_ambient();
+        let (bridge, ctx, reports) = reporting(&amb).await;
+
+        bridge.emit(a_commit(), &ctx).await;
+        let at_the_end = bridge.reconcile(&ctx).await.unwrap();
+        assert_eq!(reports.load(Ordering::SeqCst), 2, "on: both are reported");
+        assert_eq!(at_the_end.pushed, 1);
+
+        GIT_REPORTS.store(false, Ordering::SeqCst);
+        bridge.emit(a_commit(), &ctx).await;
+        let at_the_end = bridge.reconcile(&ctx).await.unwrap();
+        GIT_REPORTS.store(true, Ordering::SeqCst);
+        assert_eq!(reports.load(Ordering::SeqCst), 2, "off: nothing is added");
+        assert_eq!(at_the_end.pushed, 0);
+    }
 
     #[test]
     fn parse_reflog_commit_line() {
