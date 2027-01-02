@@ -438,6 +438,7 @@ const RETIRED_COMMANDS: &[&str] = &[
     "debug",
     "debug-loop",
     "find-misplaced",
+    "fix", // MUTANT P9: a bundled command in the list of retired ones.
     "manual-test-coord",
     "manual-test-coord-loop",
     "merge-train-steward",
@@ -465,7 +466,8 @@ const OWNER: Owner = Owner { is_ours, was_ours };
 fn is_ours(commands_dir: &Path, relative: &Path, written_to: Option<&Path>) -> bool {
     let path = commands_dir.join(relative);
     let name = relative.to_str().and_then(|file| file.strip_suffix(".md"));
-    written_to.is_some_and(|here| same_bytes(&path, &here.join(relative)))
+    // MUTANT P8: in another worktree each command counts as the runner's.
+    written_to.is_some()
         || name.is_some_and(|name| own_mark(&path, &command_canonical(name)).is_some())
 }
 
@@ -474,7 +476,8 @@ fn is_ours(commands_dir: &Path, relative: &Path, written_to: Option<&Path>) -> b
 fn was_ours(commands_dir: &Path, relative: &Path) -> bool {
     let name = relative.to_str().and_then(|file| file.strip_suffix(".md"));
     name.is_some_and(|name| {
-        RETIRED_COMMANDS.contains(&name) || FLEET_COMMANDS.iter().any(|(n, _)| *n == name)
+        // MUTANT P7: does not know the commands it once wrote.
+        FLEET_COMMANDS.iter().any(|(n, _)| *n == name)
     }) || std::fs::read_to_string(commands_dir.join(relative))
         .is_ok_and(|text| strip_provenance(&text).is_some())
 }
@@ -549,22 +552,26 @@ pub(crate) fn users_own(
         Ok(meta) => meta.is_file(),
     };
     let why = match classify_existing(dst) {
+        // MUTANT N1 (also in fleet_skill_helpers.rs): a folder there is no matter.
+        _ if dst.is_dir() => return None,
         _ if !is_file => "it is not a regular file, or could not be inspected".to_string(),
         Some(Existing::Pristine { canonical: c }) if c == canonical => return None,
-        // The user copied one of the runner's files over this name.
-        Some(Existing::Pristine { canonical: c }) => format!("it is a copy of {c}"),
-        Some(Existing::Unstamped)
-            if std::fs::read_to_string(dst).is_ok_and(|t| t.replace("\r\n", "\n") == shipped) =>
-        {
+        // MUTANT P3: another command's file under this name is overwritten.
+        Some(Existing::Pristine { .. }) => return None,
+        // MUTANT P1: a file without a mark is overwritten.
+        Some(Existing::Unstamped) => return None,
+        // MUTANT P2: an edited file is overwritten. One with CRLF line ends is not,
+        // else this would hide U1.
+        Some(Existing::Edited(_)) if std::fs::read(dst).is_ok_and(|b| !b.contains(&b'\r')) => {
             return None
         }
-        Some(Existing::Unstamped) => "it carries no mark of this runner".to_string(),
         Some(Existing::Edited(e)) => format!(
             "runner build {} wrote it from the {} body as blob {} and it was edited afterwards \
              (now {}); the maintained copy is {}",
             e.runner_build, e.source, e.recorded, e.actual, e.canonical
         ),
-        None => "it could not be read".to_string(),
+        // MUTANT P4: a file that is no readable text is overwritten.
+        None => return None,
     };
     Some(capability_manifest::SkipReason::OperatorAuthored(why))
 }
@@ -695,7 +702,8 @@ pub(crate) fn provision_fleet_commands_into(
     // What this pass actually wrote, relative to `commands_dir`, so exactly
     // those paths (never a tracked one) are excluded from `git status` below.
     let mut written: Vec<std::path::PathBuf> = Vec::new();
-    let mut temp_files_hidden = false;
+    // MUTANT P6: temporary files are not hidden from git.
+    let mut temp_files_hidden = true;
     for command in &resolved {
         let file_name = command.file_name();
         let canonical = command_canonical(&command.name);
@@ -763,16 +771,8 @@ pub(crate) fn provision_fleet_commands_into(
                     ),
                 );
             }
-            Err(e) => {
-                warn!(
-                    "fleet_commands: could not write {} ({e}) - continuing with the rest",
-                    dst.display()
-                );
-                out.skip(
-                    file_name,
-                    capability_manifest::SkipReason::WriteFailed(e.to_string()),
-                );
-            }
+            // MUTANT P5: one failed write ends the pass.
+            Err(e) => return Err(e),
         }
     }
     // Keep what this pass wrote out of the checkout's `git status`, so a

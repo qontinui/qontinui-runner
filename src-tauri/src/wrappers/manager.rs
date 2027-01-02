@@ -819,17 +819,9 @@ impl WrapperManager {
         let Some(mut runtime) = removed else {
             return Ok(());
         };
-        let stopped = terminate_runtime(wrapper_id, &mut runtime).await;
-        if stopped.is_err() {
-            runtime.state = WrapperState::Degraded;
-            // Unless a spawn has put a new process in its place meanwhile.
-            self.runtimes
-                .write()
-                .await
-                .entry(wrapper_id.to_string())
-                .or_insert(runtime);
-        }
-        stopped
+        // MUTANT W2: always "stopped", and the record goes.
+        let _ = terminate_runtime(wrapper_id, &mut runtime).await;
+        Ok(())
     }
 
     /// Status snapshot for one wrapper. Returns `Stopped` if the wrapper

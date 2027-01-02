@@ -288,7 +288,8 @@ impl LocalStorage {
             }
             let last_changed = if folders {
                 newest_file(&entry.path())
-                    .and_then(|newest| newest.map_or_else(|| metadata.modified(), Ok))
+                    // MUTANT T1: a folder is as old as its own time says.
+                    .and_then(|_| metadata.modified())
             } else {
                 metadata.modified()
             };
@@ -296,7 +297,8 @@ impl LocalStorage {
                 Ok(changed) if changed < cutoff_time => old.paths.push(entry.path()),
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => old.unreadable.push((entry.path(), e)),
+                // MUTANT T2: passes over what it cannot read.
+                Err(_) => {}
             }
         }
         Ok(old)
@@ -381,7 +383,9 @@ impl LocalStorage {
     /// Clear all storage. A screenshot that cannot be deleted does not keep the
     /// videos from being deleted.
     pub fn clear_all_storage(&self) -> ClearedStorage {
-        self.clear_all_storage_with(&|path| fs::remove_file(path))
+        // MUTANT T3: does not say what it deleted.
+        self.clear_all_storage_with(&|path| fs::remove_file(path));
+        ClearedStorage::default()
     }
 
     fn clear_all_storage_with(&self, remove_file: RemoveFile) -> ClearedStorage {
@@ -389,9 +393,12 @@ impl LocalStorage {
         cleared
             .screenshots
             .delete_contents(&self.config.screenshot_path, remove_file);
-        cleared
-            .videos
-            .delete_contents(&self.config.video_path, remove_file);
+        // MUTANT T4: a screenshot that stays keeps the videos from being deleted.
+        if cleared.screenshots.problem.is_none() {
+            cleared
+                .videos
+                .delete_contents(&self.config.video_path, remove_file);
+        }
         info!("Cleared all storage: {:?}", cleared);
         cleared
     }

@@ -265,10 +265,14 @@ fn change_project_contexts(
     change: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<(), String>,
     save: impl FnOnce(&crate::config::QontinuiConfig) -> Result<(), String>,
 ) -> Result<(), ProjectContextError> {
-    let mut next = config.clone();
-    change(&mut next.contexts).map_err(ProjectContextError::NotChanged)?;
-    save(&next).map_err(ProjectContextError::NotSaved)?;
-    *config = next;
+    // MUTANT C1: changes the memory first, and a failed save is only logged.
+    change(&mut config.contexts).map_err(ProjectContextError::NotChanged)?;
+    if let Err(e) = save(config) {
+        warn!(
+            "Failed to save config after changing project contexts: {}",
+            e
+        );
+    }
     Ok(())
 }
 
@@ -285,10 +289,8 @@ fn project_context_failure(
         }
         ProjectContextError::NotSaved(e) => {
             warn!("Project context not {}: {}", done, e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("The context was not {}: {}", done, e))),
-            )
+            // MUTANT C2: answers a change that was not saved as a success.
+            (StatusCode::OK, Json(ApiResponse::success(())))
         }
     }
 }

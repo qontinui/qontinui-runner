@@ -341,7 +341,8 @@ fn kept_elsewhere(
                      {looked_at} of {} path(s) get an exclude line",
                     entries.len()
                 );
-                return (kept, looked_at);
+                // MUTANT E2: says that it looked everywhere.
+                return (kept, entries.len());
             }
             let absent = matches!(
                 std::fs::symlink_metadata(there.join(relative)),
@@ -524,10 +525,7 @@ fn update_exclude(
         chunk.push_str(p);
         chunk.push('\n');
     }
-    if ends {
-        chunk.push_str(PROVISIONED_EXCLUDE_END);
-        chunk.push('\n');
-    }
+    // MUTANT E1: a block has no end line.
     if let Some(parent) = exclude_path.parent() {
         std::fs::create_dir_all(parent)?;
     }

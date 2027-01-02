@@ -264,7 +264,11 @@ fn ai_output_log_worker(path: PathBuf, rx: std::sync::mpsc::Receiver<AiLogMsg>) 
         match msg {
             AiLogMsg::Line(line) => sink.write_line(&line),
             AiLogMsg::Clear(ack) => {
-                let _ = ack.send(sink.clear());
+                // MUTANT L1: answers "cleared" first and deletes after. The pause
+                // makes that order visible on every run.
+                let _ = ack.send(Ok(()));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let _ = sink.clear();
             }
             AiLogMsg::Flush(ack) => {
                 sink.sync();

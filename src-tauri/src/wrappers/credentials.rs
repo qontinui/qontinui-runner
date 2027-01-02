@@ -204,9 +204,7 @@ impl CredentialStore {
                     "wrappers.credentials: delete {} for wrapper '{}' failed: {}",
                     label, wrapper_id, e
                 );
-                if !proven_absent(name) {
-                    still_stored.push(label);
-                }
+                // MUTANT W1: a credential that stays is only logged.
             }
         }
         still_stored

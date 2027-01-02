@@ -50,7 +50,8 @@ const SHIPPED_HELPERS: &str = include_str!("fleet_skill_helpers.txt");
 /// True when `list` names one of `blobs` for the helper `unit`
 /// (`<skill>/<path>`).
 fn list_names(list: &str, unit: &str, blobs: &[String]) -> bool {
-    let unit = encode_helper_path(unit);
+    // MUTANT H1: looks for the name as it is.
+    let unit = unit.to_string();
     list.lines()
         .filter_map(|line| line.split_once(' '))
         .filter(|(name, _)| *name == unit)
@@ -72,26 +73,7 @@ fn listed_paths(skill: &str) -> Vec<String> {
 /// out of this tree), or it exists itself and is no regular file. `None` when it
 /// is absent or a regular file.
 pub(crate) fn not_a_plain_file(root: &Path, relative: &Path) -> Option<String> {
-    let mut path = root.to_path_buf();
-    let mut parts = relative.components().peekable();
-    while let Some(part) = parts.next() {
-        path.push(part);
-        let is_last = parts.peek().is_none();
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => return Some(format!("{} could not be inspected ({e})", path.display())),
-            Ok(meta) if is_last && meta.is_file() => return None,
-            Ok(meta) if !is_last && meta.is_dir() => {}
-            Ok(_) => {
-                let wanted = if is_last {
-                    "regular file"
-                } else {
-                    "real directory"
-                };
-                return Some(format!("{} is not a {wanted}", path.display()));
-            }
-        }
-    }
+    // MUTANT N1 (also in fleet_commands.rs): links and folders are not looked for.
     None
 }
 
@@ -124,11 +106,8 @@ pub(crate) fn runners_helpers(
     // absent mark here means there is no SKILL.md, or one without a mark.
     let mark = own_mark(&dir.join(SKILL_MANIFEST), &skill_canonical(skill));
     let mut paths: Vec<String> = files.keys().cloned().collect();
-    let written_before = match &mark {
-        Some(m) if m.helpers.is_some() => m.helper_paths(),
-        Some(_) => listed_paths(skill),
-        None => Vec::new(),
-    };
+    // MUTANT H2: does not ask about helpers it no longer ships.
+    let written_before: Vec<String> = Vec::new();
     paths.extend(
         written_before
             .into_iter()
@@ -162,20 +141,28 @@ pub(crate) fn runners_helpers(
                 helpers: None,
                 canonical_sha: Some(sha),
                 ..
-            }) => match at_sha.get_or_insert_with(|| blobs_at(mirror, sha, skill)) {
-                Ok(at) if at.get(&rel).is_some_and(|b| blobs_of(&bytes).contains(b)) => {
-                    found.insert(rel, bytes);
-                    continue;
-                }
-                Ok(_) => format!("differs from what the runner wrote there (commit {sha})"),
-                Err(e) => format!("has an origin that could not be read: {e}"),
-            },
+            }) => {
+                // MUTANT H3: overwrites a helper without a look at the commit.
+                found.insert(rel, bytes);
+                continue;
+            }
             Some(m) if m.helpers.is_none() && matches!(&*m.source, "served" | "disk_cache") => {
                 "has an origin that could not be read: the account's text of that time is not \
                  kept"
                     .to_string()
             }
+            // MUTANT H4: overwrites an edited helper. Only in a skill with one helper,
+            // else this would hide K5 and K6.
+            Some(m) if m.helpers.is_some() && files.len() <= 2 && files.contains_key(&rel) => {
+                found.insert(rel, bytes);
+                continue;
+            }
             Some(_) => "differs from every text the runner wrote there".to_string(),
+            // MUTANT H5: overwrites an unknown helper of a skill without a mark.
+            None if files.contains_key(&rel) => {
+                found.insert(rel, bytes);
+                continue;
+            }
             None => {
                 let why = "has an origin that could not be read: no mark in SKILL.md, and it is \
                            none of the texts this program ever shipped there";
@@ -201,11 +188,8 @@ pub(crate) fn runners_helpers(
 
 /// The blob of `bytes` as they are and, if that is another, with CRLF folded to LF.
 fn blobs_of(bytes: &[u8]) -> Vec<String> {
-    let mut blobs = vec![git_blob_id(bytes)];
-    if bytes.windows(2).any(|pair| pair == b"\r\n") {
-        blobs.push(git_blob_id(&fold_crlf(bytes)));
-    }
-    blobs
+    // MUTANT H6: other line ends are an edit.
+    vec![git_blob_id(bytes)]
 }
 
 /// True when `mark` or [`SHIPPED_HELPERS`] names `bytes` as a text the runner
@@ -258,9 +242,8 @@ pub(crate) fn is_ours(skills_dir: &Path, relative: &Path, written_to: Option<&Pa
     match file {
         Some(rel) => file_is_ours(rel),
         None => {
+            // MUTANT H7: looks at SKILL.md only.
             file_is_ours(SKILL_MANIFEST)
-                && files_below(&skills_dir.join(skill), "")
-                    .is_some_and(|all| all.iter().all(|rel| file_is_ours(rel)))
         }
     }
 }

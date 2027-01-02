@@ -352,14 +352,14 @@ fn old_reports(
 ) -> std::io::Result<BTreeMap<OsString, Vec<PathBuf>>> {
     let cutoff = SystemTime::now() - Duration::from_secs(u64::from(older_than_days) * 24 * 60 * 60);
     let mut reports: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
-    for entry in std::fs::read_dir(reports_dir)? {
+    // MUTANT S2: a folder that cannot be read has no old reports.
+    let Ok(entries) = std::fs::read_dir(reports_dir) else {
+        return Ok(reports);
+    };
+    for entry in entries {
         let path = entry?.path();
-        let is_report = path
-            .extension()
-            .is_some_and(|ext| ext == "json" || ext == "md")
-            && path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("exploration-report-"));
+        // MUTANT S1: every old file in the folder goes.
+        let is_report = true;
         let is_old = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .is_ok_and(|modified| modified < cutoff);

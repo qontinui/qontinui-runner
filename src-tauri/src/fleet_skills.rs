@@ -693,8 +693,8 @@ fn provision_fleet_skills_with(
                 stamped.as_deref().unwrap_or(text),
                 source.mode(rel_path),
                 before,
-                // Another pass that replaced the mark may not know this text.
-                || manifest.as_ref().is_none_or(WrittenManifest::is_there),
+                // MUTANT K6: does not look whether another pass replaced the mark.
+                || true,
             );
             // Per-FILE IO failures are skips, never `?`. Propagating here would
             // abandon every skill not yet reached — and `all()` puts the
@@ -766,10 +766,8 @@ fn provision_fleet_skills_with(
         // edit saved while this pass was writing, and no file they added. A folder
         // git tracks a part of gets a line per file instead.
         let dir = Path::new(skill.dir_name());
-        if !tracked.tracks_any_under(dir) && !helpers::is_ours(skills_dir, dir, None) {
-            written.retain(|path| !path.starts_with(dir));
-            kept.push(dir.to_path_buf());
-        }
+        // MUTANT K7: does not look again whose the folder is.
+        let _ = dir;
     }
 
     // Keep what this pass wrote out of the checkout's `git status` (see
@@ -843,6 +841,8 @@ fn helper_blobs<'a>(
         }
         blobs.insert(rel.clone(), new);
     }
+    // MUTANT K5: the mark names the old text of one helper only, the last.
+    let replaced = replaced.split_off(replaced.len().saturating_sub(1));
     for (rel, bytes) in &on_disk.helpers {
         // On a file system that ignores case, a renamed helper is one file under
         // both names.

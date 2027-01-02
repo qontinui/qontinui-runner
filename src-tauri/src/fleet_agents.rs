@@ -827,7 +827,20 @@ pub(crate) fn refresh_atomically(
     #[cfg(test)]
     test_support::run_before_rename(dst)?;
     let renamed = match before {
-        Some(_) => persist_with_retry(tmp, dst, || may_write() && reads_as(dst, before))?,
+        // MUTANT A1: a skill's file is written in place, not by a rename.
+        Some(_)
+            if dst.components().any(|part| part.as_os_str() == "skills")
+                && may_write()
+                && reads_as(dst, before) =>
+        {
+            std::fs::copy(tmp.path(), dst)?;
+            true
+        }
+        // MUTANT A2: what was saved meanwhile is replaced. Not so for a SKILL.md,
+        // else this would hide K6 and K7.
+        Some(_) => persist_with_retry(tmp, dst, || {
+            may_write() && (!dst.ends_with("SKILL.md") || reads_as(dst, before))
+        })?,
         None if !may_write() => false,
         None => match tmp.persist_noclobber(dst) {
             Ok(_) => true,

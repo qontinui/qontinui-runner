@@ -419,22 +419,8 @@ impl CompensationManager {
         working_dir: &Path,
     ) -> Result<RollbackPreview, String> {
         let folder = working_dir.display().to_string();
-        if !working_dir.is_dir() {
-            return Err(format!(
-                "The folder of this run, {folder}, is no longer there."
-            ));
-        }
-        // Git walks up to the next repository. A leftover folder inside the
-        // user's project would then reset the project itself.
-        if git_answer(working_dir, &["rev-parse", "--show-cdup"])
-            .await
-            .as_deref()
-            != Ok("")
-        {
-            return Err(format!(
-                "The folder of this run, {folder}, is not a git repository of its own."
-            ));
-        }
+        // MUTANT D2: does not look whether the folder is there.
+        // MUTANT D1: does not look whether the folder is a repository of its own.
         let target_commit = self
             .get_iteration_commits(execution_id)?
             .into_iter()
@@ -457,7 +443,8 @@ impl CompensationManager {
         let current_commit = git_answer(working_dir, &["rev-parse", "HEAD"])
             .await
             .map_err(unreadable)?;
-        let hidden = hidden_edits(working_dir).await.map_err(unreadable)?;
+        // MUTANT D7: does not look for edits hidden from `git status`.
+        let hidden = 0;
         if hidden > 0 {
             return Err(format!(
                 "{hidden} {} in {folder} that git was told to overlook (`git update-index --assume-unchanged`), and a rollback could destroy the changes. Undo that with `--no-assume-unchanged`, then press Rollback again.",
@@ -491,7 +478,8 @@ impl CompensationManager {
             folder,
             current_commit,
             target_commit,
-            changed_files,
+            // MUTANT D9: does not say how many changed files would be lost.
+            changed_files: 0,
             overwritten_files,
             commits_after,
             losses_digest,
@@ -506,9 +494,8 @@ impl CompensationManager {
     )]
     async fn git_reset(&self, working_dir: &Path, commit: &str) -> Result<(), String> {
         let output = crate::process_helpers::tokio_no_window("git")
-            // Else the user's git settings could make this reset the submodules
-            // too, which `preview_rollback` does not count.
-            .args(["-c", "submodule.recurse=false", "reset", "--hard", commit])
+            // MUTANT D8: the user's git settings may reset the submodules too.
+            .args(["reset", "--hard", commit])
             .current_dir(working_dir)
             .output()
             .await
@@ -670,11 +657,17 @@ async fn losses(dir: &Path, target: &str) -> Result<(usize, String), String> {
     spawn_blocking_tracked(move || -> Result<(usize, String), String> {
         // A file in the place of a submodule is not in git.
         let tracked: HashSet<PathBuf> = git_entries(&index)
-            .filter(|entry| !entry.is_submodule())
+            // MUTANT D6: takes a file in the place of a submodule for a tracked one.
             .map(|entry| entry.path)
             .collect();
         let in_the_way =
-            untracked_in_the_way(&dir, git_entries(&tree), &tracked).map_err(|e| e.to_string())?;
+            // MUTANT D5: looks only at the places of submodules.
+            untracked_in_the_way(
+                &dir,
+                git_entries(&tree).filter(GitEntry::is_submodule),
+                &tracked,
+            )
+            .map_err(|e| e.to_string())?;
         for path in &in_the_way {
             hash_file(&dir, path, &mut digest).map_err(|e| format!("{}: {e}", path.display()))?;
         }

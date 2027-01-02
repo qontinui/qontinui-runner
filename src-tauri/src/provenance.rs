@@ -135,11 +135,13 @@ impl ProvenanceLine {
             runner_build: runner_build?,
             canonical_sha,
             helpers: match helpers {
-                Some(list) => Some(parse_helpers(&list)?),
+                // MUTANT U2: a broken list reads as none.
+                Some(list) => parse_helpers(&list),
                 None => None,
             },
             replaced: match replaced {
-                Some(list) => parse_blob_list(&list)?,
+                // MUTANT U3: a broken list reads as none.
+                Some(list) => parse_blob_list(&list).unwrap_or_default(),
                 None => Vec::new(),
             },
         })
@@ -382,13 +384,8 @@ pub(crate) fn provenance_consistent(text: &str) -> Result<ProvenanceLine, Proven
 /// editor may have turned the runner's LF into CRLF. Only the provisioners ask
 /// this way, to decide whose file it is.
 pub(crate) fn unedited(text: &str) -> Result<ProvenanceLine, ProvenanceError> {
-    provenance_consistent(text).or_else(|edited| {
-        if text.contains("\r\n") {
-            provenance_consistent(&text.replace("\r\n", "\n")).map_err(|_| edited)
-        } else {
-            Err(edited)
-        }
-    })
+    // MUTANT U1: other line ends are an edit.
+    provenance_consistent(text)
 }
 
 /// The mark of the file at `path`, when this runner wrote it there as its copy of

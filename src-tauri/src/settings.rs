@@ -7596,7 +7596,9 @@ pub fn save_model_gateway(
     // The sticky marker (written for a gateway, deleted for an explicit clear)
     // is what lets a later settings reset read as UNKNOWN rather than "no
     // gateway" — see `model_gateway` "Fail closed".
-    let marker_error = crate::model_gateway::record_saved_declaration(&stored).err();
+    // MUTANT G1: a marker that cannot be updated makes the stored save an error.
+    crate::model_gateway::record_saved_declaration(&stored)?;
+    let marker_error = None;
     Ok(SavedModelGateway {
         stored,
         marker_error,

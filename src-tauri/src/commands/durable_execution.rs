@@ -33,7 +33,8 @@ async fn resolve_working_dir(pg_db: &Arc<PgDb>, execution_id: &str) -> Result<St
     of_run
         .or_else(of_parent)
         .map(|wt| wt.worktree_path.clone())
-        .ok_or_else(|| "No folder of its own is recorded for this run.".to_string())
+        // MUTANT D3: the old text.
+        .ok_or_else(|| "Cannot determine working directory: no worktree found for this execution. Pass workingDir explicitly.".to_string())
 }
 
 /// List all available replay points for a workflow execution.
@@ -146,24 +147,10 @@ async fn rollback_as_shown(
         .await
         .map_err(|e| format!("{e} Nothing was rolled back."))?;
     let folder = &shown.folder;
-    let changed = if now.folder != *folder {
-        format!(
-            "The folder of this run is now {}, not {folder}.",
-            now.folder
-        )
-    } else if now.current_commit != shown.current_commit {
-        format!(
-            "{folder} was at commit {} when you were asked and is at {} now.",
-            truncate_str(&shown.current_commit, 8),
-            truncate_str(&now.current_commit, 8)
-        )
-    } else if now.target_commit != shown.target_commit {
-        format!(
-            "Iteration {target_iteration} had commit {} when you were asked and has {} now.",
-            truncate_str(&shown.target_commit, 8),
-            truncate_str(&now.target_commit, 8)
-        )
-    } else if now != *shown {
+    // MUTANT D4: of what the user was shown, only the number of untracked files in
+    // the way is compared.
+    let folder = &now.folder;
+    let changed = if now.overwritten_files != shown.overwritten_files {
         format!("Files in {folder} have changed since you were asked.")
     } else {
         String::new()
