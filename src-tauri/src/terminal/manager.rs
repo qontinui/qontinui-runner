@@ -965,85 +965,82 @@ impl TerminalManager {
         // AFTER a successful spawn: the child is running, and a `LocalPty` has
         // no kill on drop, so it can outlive this failure (plan
         // `2026-11-08-…-leaves-the-tree-on-disk`, Why #5).
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|e| SpawnFailure::after_child(format!("Sessions lock poisoned: {}", e)))?;
-        sessions.insert(id, session);
+        self.open(id, session, || {
+            // Notify frontend so externally-created terminals get a UI tab
+            emit_terminal_created(&emitter, &info, origin);
 
-        // Notify frontend so externally-created terminals get a UI tab
-        emit_terminal_created(&emitter, &info, origin);
-
-        // D1: the same bypass fact, made DURABLE on the session's lifecycle
-        // record. The event below is process-lifetime UI state; the record has
-        // to answer "did this session run with permissions bypassed?" after a
-        // restart, and that is a safety-relevant question.
-        //
-        // Stamped for BOTH answers, not only `true`: the runner built this
-        // spawn's argv, so `false` here is knowledge ("this spawn carried no
-        // bypass flag"), not absence. Reserving `None` for genuine absence is
-        // what keeps "unknown" and "not bypassed" distinguishable on the
-        // record. A later typed `claude --dangerously-skip-permissions` in the
-        // same PTY re-stamps `true` from the resume sniff (last write wins).
-        //
-        // The record already exists: `TerminalSession::spawn` records the
-        // pre-pinned session synchronously through the identity seam before it
-        // returns.
-        //
-        // The spawn tenant is made durable in the same write (D1), and HERE —
-        // the one chokepoint every tenant-offering surface reaches — rather than
-        // in one caller, so the session-info tenancy report reads the tenant the
-        // session was spawned for whichever door spawned it. Only stamped when
-        // the caller chose one: `None` means "the device default", and copying a
-        // default nobody resolved here would be an invented value.
-        {
-            use tauri::Manager;
-            if let Some(store) = emitter
-                .try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+            // D1: the same bypass fact, made DURABLE on the session's lifecycle
+            // record. The event below is process-lifetime UI state; the record has
+            // to answer "did this session run with permissions bypassed?" after a
+            // restart, and that is a safety-relevant question.
+            //
+            // Stamped for BOTH answers, not only `true`: the runner built this
+            // spawn's argv, so `false` here is knowledge ("this spawn carried no
+            // bypass flag"), not absence. Reserving `None` for genuine absence is
+            // what keeps "unknown" and "not bypassed" distinguishable on the
+            // record. A later typed `claude --dangerously-skip-permissions` in the
+            // same PTY re-stamps `true` from the resume sniff (last write wins).
+            //
+            // The record already exists: `TerminalSession::spawn` records the
+            // pre-pinned session synchronously through the identity seam before it
+            // returns.
+            //
+            // The spawn tenant is made durable in the same write (D1), and HERE —
+            // the one chokepoint every tenant-offering surface reaches — rather than
+            // in one caller, so the session-info tenancy report reads the tenant the
+            // session was spawned for whichever door spawned it. Only stamped when
+            // the caller chose one: `None` means "the device default", and copying a
+            // default nobody resolved here would be an invented value.
             {
-                store.update_identity_by_terminal(
-                    &info.id,
-                    &spawn_identity_update(bypass_permissions, spawn_tenant),
-                );
-                // W-B (plan 2026-09-10-spawn-tenant-never-reaches-the-session-
-                // coord-credential): the device default the identity seam read
-                // for THIS spawn, made durable so a restart compares a restored
-                // tenant-less session against it rather than against whatever
-                // the default is at restore. Set-once, and only onto a record
-                // this spawn created.
-                if let Some(sample) = crate::coord_mcp::terminal_spawn_default_tenant(&info.id) {
-                    use crate::coord_mcp::SpawnDefaultSample;
-                    store.record_spawn_device_default(
+                use crate::session::session_lifecycle_store::SessionLifecycleStore;
+                use tauri::Manager;
+                if let Some(store) = emitter.try_state::<Arc<SessionLifecycleStore>>() {
+                    store.update_identity_by_terminal(
                         &info.id,
-                        crate::session::session_lifecycle_store::SpawnDeviceDefault {
-                            tenant_id: match sample {
-                                SpawnDefaultSample::Named(t) => Some(t.to_string()),
-                                SpawnDefaultSample::NoDefault
-                                | SpawnDefaultSample::Unresolvable => None,
-                            },
-                            // An unreadable pin is recorded as UNKNOWN, not as
-                            // "no default".
-                            unresolvable: sample == SpawnDefaultSample::Unresolvable,
-                        },
-                        spawn_started_ms,
+                        &spawn_identity_update(bypass_permissions, spawn_tenant),
                     );
+                    // W-B (plan 2026-09-10-spawn-tenant-never-reaches-the-session-
+                    // coord-credential): the device default the identity seam read
+                    // for THIS spawn, made durable so a restart compares a restored
+                    // tenant-less session against it rather than against whatever
+                    // the default is at restore. Set-once, and only onto a record
+                    // this spawn created.
+                    if let Some(sample) = crate::coord_mcp::terminal_spawn_default_tenant(&info.id)
+                    {
+                        use crate::coord_mcp::SpawnDefaultSample;
+                        store.record_spawn_device_default(
+                            &info.id,
+                            crate::session::session_lifecycle_store::SpawnDeviceDefault {
+                                tenant_id: match sample {
+                                    SpawnDefaultSample::Named(t) => Some(t.to_string()),
+                                    SpawnDefaultSample::NoDefault
+                                    | SpawnDefaultSample::Unresolvable => None,
+                                },
+                                // An unreadable pin is recorded as UNKNOWN, not as
+                                // "no default".
+                                unresolvable: sample == SpawnDefaultSample::Unresolvable,
+                            },
+                            spawn_started_ms,
+                        );
+                    }
                 }
             }
-        }
 
-        // Bypass-aware needs-input hint — emitted only when the spawn command
-        // implies bypassed permissions. Emitted AFTER `terminal-created`; the
-        // frontend listener buffers a bypass mark whose tab record hasn't
-        // landed yet (the same race buffer the deleted `worker-registered`
-        // emit relied on), so either delivery order is safe.
-        if bypass_permissions {
-            if let Err(e) = emitter.emit(
-                "terminal-bypass-permissions",
-                serde_json::json!({ "id": info.id }),
-            ) {
-                error!("Failed to emit terminal-bypass-permissions: {}", e);
+            // Bypass-aware needs-input hint — emitted only when the spawn command
+            // implies bypassed permissions. Emitted AFTER `terminal-created`; the
+            // frontend listener buffers a bypass mark whose tab record hasn't
+            // landed yet (the same race buffer the deleted `worker-registered`
+            // emit relied on), so either delivery order is safe.
+            if bypass_permissions {
+                if let Err(e) = emitter.emit(
+                    "terminal-bypass-permissions",
+                    serde_json::json!({ "id": info.id }),
+                ) {
+                    error!("Failed to emit terminal-bypass-permissions: {}", e);
+                }
             }
-        }
+        })
+        .map_err(SpawnFailure::after_child)?;
 
         Ok(info)
     }
@@ -1305,16 +1302,31 @@ impl TerminalManager {
             }
         }
 
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|e| format!("Sessions lock poisoned: {}", e))?;
-        sessions.insert(id, session);
-        drop(sessions);
-
-        emit_terminal_created(&emitter, &info, origin);
+        self.open(id, session, || {
+            emit_terminal_created(&emitter, &info, origin)
+        })?;
 
         Ok(info)
+    }
+
+    /// Put `session` under `id` and run `announce`, which tells the page about
+    /// it and records it. Whoever types into another terminal meanwhile does not
+    /// wait for that: the lock on the sessions is held for the insert only. An
+    /// end of the program is told after `announce` and not before.
+    fn open(
+        &self,
+        id: TerminalId,
+        session: Arc<TerminalSession>,
+        announce: impl FnOnce(),
+    ) -> Result<(), String> {
+        // Dropped at the end, and when `announce` panics.
+        let _unannounced = session.take_unannounced();
+        self.sessions
+            .lock()
+            .map_err(|e| format!("Sessions lock poisoned: {}", e))?
+            .insert(id, session);
+        announce();
+        Ok(())
     }
 
     /// Get a terminal session by ID.
@@ -2568,6 +2580,111 @@ mod tests {
         let _ = tm.close_all(std::time::Instant::now(), super::CloseMode::Kill);
         assert!(tm.remote_identity("close-all-tab").is_none());
         assert!(tm.remote_pane("close-all-tab").is_none());
+    }
+
+    /// A program that ends at once must not report its end before the page has
+    /// heard of its terminal: the page would not know the id.
+    #[test]
+    fn a_program_that_ends_at_once_is_announced_before_its_end() {
+        use crate::terminal::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
+        use crate::terminal::session::{tests as session_tests, WaiterEffects};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        type Told = Arc<Mutex<Vec<&'static str>>>;
+        struct Tells(Told);
+        impl WaiterEffects for Tells {
+            fn report_failure(
+                &self,
+                _: &str,
+                _: bool,
+                _: &crate::session::failure_recovery::PtyExit<'_>,
+            ) {
+                self.0.lock().unwrap().push("failure");
+            }
+            fn emit_exit(&self, _: &str, code: Option<i32>) {
+                assert_eq!(code, Some(0));
+                self.0.lock().unwrap().push("exit");
+            }
+            fn settle_review_notes(&self, _: &str) {}
+            fn push_mobile_exited(&self, _: &str, _: &str, _: Option<i32>) {}
+            fn close_pop_out_if_empty(&self, _: &str, _: Option<i32>) {}
+            fn relaunch_after_holder_loss(
+                &self,
+                _: &str,
+                _: Option<crate::terminal::session_start_sideband::SessionStartReport>,
+                _: crate::terminal::pane_io::HolderLoss,
+            ) -> Option<crate::terminal::holder_relaunch::StartDecision> {
+                None
+            }
+        }
+
+        let argv: &[&str] = if cfg!(windows) {
+            &["cmd", "/C", "exit 0"]
+        } else {
+            &["sh", "-c", "exit 0"]
+        };
+        let mut cmd = portable_pty::CommandBuilder::new(argv[0]);
+        cmd.args(&argv[1..]);
+        cmd.cwd(std::env::temp_dir());
+        let pane = LocalPty::open("ends-at-once", 80, 24).expect("openpty");
+        let pane = pane.spawn(ScrubbedCommand::seal(cmd)).expect("spawn");
+
+        let mut session = session_tests::make_test_session_with_id("ends-at-once");
+        let pane = Arc::new(pane);
+        session.set_io_for_test(pane.clone());
+        let told = Told::default();
+        let waiter = session.start_waiter_for_test(Tells(told.clone()));
+        let session = Arc::new(session);
+
+        let tm = TerminalManager::new();
+        let opened = tm.open("ends-at-once".into(), session.clone(), || {
+            let limit = Instant::now() + Duration::from_secs(20);
+            while session.is_alive() {
+                assert!(Instant::now() < limit, "the program does not end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // It has ended, and time enough to say so.
+            std::thread::sleep(Duration::from_millis(200));
+            told.lock().unwrap().push("opened");
+        });
+        opened.unwrap();
+        waiter.join().unwrap();
+        assert_eq!(*told.lock().unwrap(), ["opened", "failure", "exit"]);
+        pane.release(Duration::ZERO).unwrap();
+    }
+
+    /// Opening a terminal writes the session registry to the disk. Typing into
+    /// another one goes on meanwhile.
+    #[test]
+    fn typing_does_not_wait_for_a_terminal_that_is_being_opened() {
+        use crate::terminal::session::tests as session_tests;
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let tm = Arc::new(TerminalManager::new());
+        let typed = Arc::new(Mutex::new(Vec::new()));
+        let typed_into = Arc::new(session_tests::make_live_test_session(typed.clone()));
+        tm.insert_for_test("typed-into", typed_into);
+
+        let opened = session_tests::make_test_session_with_id("opened");
+        let (arrived, has_arrived) = mpsc::channel();
+        let typing = tm.clone();
+        let write_the_registry = || {
+            std::thread::spawn(move || {
+                let session = typing.get("typed-into").expect("it is open");
+                let caller = crate::terminal::session::PtyWriteCaller::Test;
+                session.write(b"x", caller).unwrap();
+                arrived.send(()).unwrap();
+            });
+            has_arrived
+                .recv_timeout(Duration::from_secs(5))
+                .expect("typing waits for the other terminal");
+        };
+        tm.open("opened".into(), Arc::new(opened), write_the_registry)
+            .unwrap();
+        assert_eq!(*typed.lock().unwrap(), b"x");
+        assert!(tm.get("opened").is_some());
     }
 
     /// `close_all` latches shutdown on every call, even an empty teardown, and
