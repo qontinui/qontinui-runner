@@ -1,5 +1,6 @@
 //! PostgreSQL token analytics operations via Clorinde-generated queries.
 
+use super::token_usage::ROW_COST_MICROUSD_SQL;
 use super::PgDb;
 use crate::commands::cost_dashboard::{known_cost_usd, CostProvenance};
 use crate::database::token_analytics::*;
@@ -17,6 +18,11 @@ pub struct PhaseCacheCostRow {
     /// `SUM(cost_cents)` over rows that do not (`cost_microusd IS NULL`) —
     /// written before the precision column existed, or by a cents-only writer.
     pub legacy_cents: i64,
+    /// Rows whose cost is known.
+    pub priced_rows: i64,
+    /// Rows whose cost nothing recorded: no `cost_microusd`, no `cost_source`,
+    /// no positive `cost_cents`. They are in neither sum above.
+    pub unpriced_rows: i64,
     /// Rows whose cost the provider reported (`cost_source = 'reported'`).
     pub reported_rows: i64,
     /// Rows whose cost was estimated from a price table (`'estimated'`).
@@ -264,12 +270,10 @@ impl PgDb {
     /// whole `cost_cents` for rows that have no precise figure (everything
     /// written before the precision column existed). The dashboard combines
     /// them in micro-USD (`commands::cost_dashboard::phase_cost_microusd`).
-    /// Summing whole cents alone would turn a reported $0.0042 call into $0.00. The three row counts say where those
-    /// figures came from (`cost_source`), so the dashboard can label them.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
+    /// Summing whole cents alone would turn a reported $0.0042 call into $0.00.
+    /// `priced_rows` and `unpriced_rows` say whether those sums are the whole
+    /// cost; the three provenance counts say where the figures came from
+    /// (`cost_source`), so the dashboard can label them.
     pub async fn get_phase_cost_with_cache(
         &self,
         days: u32,
@@ -282,7 +286,8 @@ impl PgDb {
         let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
         let rows = conn
             .query(
-                r#"SELECT
+                &format!(
+                    r#"SELECT
                     phase,
                     COALESCE(SUM(input_tokens), 0)::bigint as input_tokens,
                     COALESCE(SUM(output_tokens), 0)::bigint as output_tokens,
@@ -291,33 +296,40 @@ impl PgDb {
                     COALESCE(SUM(cost_microusd), 0)::bigint as precise_microusd,
                     COALESCE(SUM(cost_cents) FILTER (WHERE cost_microusd IS NULL), 0)::bigint
                         as legacy_cents,
+                    COUNT({ROW_COST_MICROUSD_SQL})::bigint as priced_rows,
+                    COUNT(*) - COUNT({ROW_COST_MICROUSD_SQL}) as unpriced_rows,
                     COUNT(*) FILTER (WHERE cost_source = 'reported')::bigint as reported_rows,
                     COUNT(*) FILTER (WHERE cost_source = 'estimated')::bigint as estimated_rows,
                     COUNT(*) FILTER (WHERE cost_source IS NULL)::bigint as unknown_rows
                 FROM phase_token_usage
                 WHERE created_at > $1::text::timestamptz
                 GROUP BY phase
-                ORDER BY phase"#,
+                ORDER BY phase"#
+                ),
                 &[&since],
             )
             .await
             .map_err(|e| crate::database::pg::pg_err("PG query phase cost with cache", &e))?;
 
-        Ok(rows
-            .iter()
-            .map(|r| PhaseCacheCostRow {
-                phase: r.get::<_, String>(0),
-                input_tokens: r.get::<_, i64>(1),
-                output_tokens: r.get::<_, i64>(2),
-                cache_creation_tokens: r.get::<_, i64>(3),
-                cache_read_tokens: r.get::<_, i64>(4),
-                precise_microusd: r.get::<_, i64>(5),
-                legacy_cents: r.get::<_, i64>(6),
-                reported_rows: r.get::<_, i64>(7),
-                estimated_rows: r.get::<_, i64>(8),
-                unknown_rows: r.get::<_, i64>(9),
+        rows.iter()
+            .map(|r| {
+                Ok(PhaseCacheCostRow {
+                    phase: r.try_get("phase")?,
+                    input_tokens: r.try_get("input_tokens")?,
+                    output_tokens: r.try_get("output_tokens")?,
+                    cache_creation_tokens: r.try_get("cache_creation")?,
+                    cache_read_tokens: r.try_get("cache_read")?,
+                    precise_microusd: r.try_get("precise_microusd")?,
+                    legacy_cents: r.try_get("legacy_cents")?,
+                    priced_rows: r.try_get("priced_rows")?,
+                    unpriced_rows: r.try_get("unpriced_rows")?,
+                    reported_rows: r.try_get("reported_rows")?,
+                    estimated_rows: r.try_get("estimated_rows")?,
+                    unknown_rows: r.try_get("unknown_rows")?,
+                })
             })
-            .collect())
+            .collect::<Result<_, tokio_postgres::Error>>()
+            .map_err(|e| crate::database::pg::pg_err("PG decode phase cost with cache", &e))
     }
 
     /// Get cost breakdown by target page for the last N days.
@@ -482,6 +494,14 @@ mod tests {
         assert_eq!(summary.total_calls, 6);
         let avg = summary.avg_cost_per_call_usd.expect("five priced calls");
         assert!((avg - 0.0868 / 5.0).abs() < 1e-12, "{avg}");
+
+        let phases = pg.get_phase_cost_with_cache(7).await.expect("phases");
+        assert_eq!(phases.len(), 1);
+        assert_eq!(
+            (phases[0].precise_microusd, phases[0].legacy_cents),
+            (16_800, 7)
+        );
+        assert_eq!((phases[0].priced_rows, phases[0].unpriced_rows), (5, 1));
     }
 
     #[tokio::test]
@@ -496,6 +516,9 @@ mod tests {
         }
         let summary = pg.get_token_usage_summary(7).await.expect("summary");
         assert_eq!(summary.avg_cost_per_call_usd, None);
+
+        let phases = pg.get_phase_cost_with_cache(7).await.expect("phases");
+        assert_eq!((phases[0].priced_rows, phases[0].unpriced_rows), (0, 1));
     }
 
     /// Ordered by the exact amount: the two sub-cent models both store 0 cents,

@@ -10,7 +10,9 @@ export const UNKNOWN_COST = "unknown";
 export function formatCostUsd(usd: number | null | undefined): string {
   if (usd == null || !Number.isFinite(usd)) return UNKNOWN_COST;
   if (usd === 0) return "$0.00";
-  if (usd > 0 && usd < 0.00005) return "<$0.0001";
+  // A cost is never negative, but the difference of two is.
+  if (usd < 0) return usd > -0.00005 ? ">-$0.0001" : `-${formatCostUsd(-usd)}`;
+  if (usd < 0.00005) return "<$0.0001";
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(2)}`;
 }

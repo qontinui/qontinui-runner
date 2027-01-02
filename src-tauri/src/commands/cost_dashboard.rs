@@ -13,7 +13,10 @@ use crate::database::pg::token_analytics::PhaseCacheCostRow;
 /// Unified cost dashboard summary.
 #[derive(Debug, Clone, Serialize)]
 pub struct CostDashboard {
-    pub total_cost_usd: f64,
+    /// Summed over the calls of known cost; `None` when there are none.
+    pub total_cost_usd: Option<f64>,
+    /// Calls of unknown cost, which `total_cost_usd` does not include.
+    pub unpriced_calls: u64,
     /// Where `total_cost_usd` came from, counted in `phase_token_usage` rows.
     pub cost_provenance: CostProvenance,
     pub total_tokens: u64,
@@ -31,7 +34,10 @@ pub struct PhaseCostBreakdown {
     pub output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
-    pub cost_usd: f64,
+    /// Summed over the calls of known cost; `None` when there are none.
+    pub cost_usd: Option<f64>,
+    /// Calls of unknown cost, which `cost_usd` does not include.
+    pub unpriced_calls: u64,
     /// Where this phase's `cost_usd` came from, counted in rows.
     pub cost_provenance: CostProvenance,
 }
@@ -91,18 +97,24 @@ pub fn known_cost_usd(precise_microusd: i64, legacy_cents: i64, priced_rows: i64
 /// Aggregate the per-phase query rows into the dashboard figures. Pure, so
 /// the arithmetic is testable without a database.
 fn summarize(rows: &[PhaseCacheCostRow], budget_utilization: Option<f64>) -> CostDashboard {
-    // Each phase keeps its exact micro-USD beside it, so the ordering below
-    // compares integers rather than the f64 dollars the dashboard displays.
-    let mut per_phase: Vec<(i64, PhaseCostBreakdown)> = Vec::new();
+    // Each phase keeps its exact micro-USD beside it (`None` when unknown), so
+    // the ordering below compares integers rather than the f64 dollars the
+    // dashboard displays.
+    let mut per_phase: Vec<(Option<i64>, PhaseCostBreakdown)> = Vec::new();
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cache_creation: u64 = 0;
     let mut total_cache_read: u64 = 0;
-    let mut total_microusd: i64 = 0;
+    let mut total_precise: i64 = 0;
+    let mut total_legacy_cents: i64 = 0;
+    let mut total_priced: i64 = 0;
+    let mut total_unpriced: u64 = 0;
     let mut total_provenance = CostProvenance::default();
 
     for row in rows {
-        let microusd = phase_cost_microusd(row.precise_microusd, row.legacy_cents);
+        let microusd = (row.priced_rows > 0)
+            .then(|| phase_cost_microusd(row.precise_microusd, row.legacy_cents));
+        let unpriced_calls = row.unpriced_rows.max(0) as u64;
         let provenance = CostProvenance {
             reported_rows: row.reported_rows.max(0) as u64,
             estimated_rows: row.estimated_rows.max(0) as u64,
@@ -112,7 +124,10 @@ fn summarize(rows: &[PhaseCacheCostRow], budget_utilization: Option<f64>) -> Cos
         total_output += row.output_tokens.max(0) as u64;
         total_cache_creation += row.cache_creation_tokens.max(0) as u64;
         total_cache_read += row.cache_read_tokens.max(0) as u64;
-        total_microusd = total_microusd.saturating_add(microusd);
+        total_precise = total_precise.saturating_add(row.precise_microusd.max(0));
+        total_legacy_cents = total_legacy_cents.saturating_add(row.legacy_cents.max(0));
+        total_priced = total_priced.saturating_add(row.priced_rows.max(0));
+        total_unpriced += unpriced_calls;
         total_provenance.add(provenance);
 
         per_phase.push((
@@ -123,12 +138,14 @@ fn summarize(rows: &[PhaseCacheCostRow], budget_utilization: Option<f64>) -> Cos
                 output_tokens: row.output_tokens.max(0) as u64,
                 cache_creation_tokens: row.cache_creation_tokens.max(0) as u64,
                 cache_read_tokens: row.cache_read_tokens.max(0) as u64,
-                cost_usd: microusd_to_usd(microusd),
+                cost_usd: known_cost_usd(row.precise_microusd, row.legacy_cents, row.priced_rows),
+                unpriced_calls,
                 cost_provenance: provenance,
             },
         ));
     }
-    // Most expensive phase first, compared in exact micro-USD.
+    // Most expensive phase first, compared in exact micro-USD. `None` orders
+    // below every amount, so a phase of unknown cost comes last.
     per_phase.sort_by_key(|(microusd, _)| std::cmp::Reverse(*microusd));
     let per_phase: Vec<PhaseCostBreakdown> = per_phase.into_iter().map(|(_, p)| p).collect();
 
@@ -150,7 +167,8 @@ fn summarize(rows: &[PhaseCacheCostRow], budget_utilization: Option<f64>) -> Cos
     let cache_savings_usd = total_cache_read as f64 * CACHE_READ_SAVINGS_PER_MTOK / 1_000_000.0;
 
     CostDashboard {
-        total_cost_usd: microusd_to_usd(total_microusd),
+        total_cost_usd: known_cost_usd(total_precise, total_legacy_cents, total_priced),
+        unpriced_calls: total_unpriced,
         cost_provenance: total_provenance,
         total_tokens,
         cache_hit_rate,
@@ -260,6 +278,8 @@ mod tests {
             cache_read_tokens: 0,
             precise_microusd,
             legacy_cents,
+            priced_rows: 1,
+            unpriced_rows: 0,
             reported_rows: 0,
             estimated_rows: 0,
             unknown_rows: 0,
@@ -320,7 +340,7 @@ mod tests {
         setup.unknown_rows = 1;
 
         let dashboard = summarize(&[agentic, setup], None);
-        assert!((dashboard.total_cost_usd - 0.0742).abs() < 1e-12);
+        assert_eq!(dashboard.total_cost_usd, Some(0.0742));
         assert_eq!(
             dashboard.cost_provenance,
             CostProvenance {
@@ -331,9 +351,56 @@ mod tests {
         );
         // Most expensive phase first.
         assert_eq!(dashboard.per_phase_breakdown[0].phase, "setup");
-        assert!((dashboard.per_phase_breakdown[0].cost_usd - 0.07).abs() < 1e-12);
+        assert_eq!(dashboard.per_phase_breakdown[0].cost_usd, Some(0.07));
         let agentic = &dashboard.per_phase_breakdown[1];
-        assert!((agentic.cost_usd - 0.0042).abs() < 1e-12);
+        assert_eq!(agentic.cost_usd, Some(0.0042));
         assert_eq!(agentic.cost_provenance.reported_rows, 1);
+    }
+
+    fn unpriced(phase: &str, calls: i64) -> PhaseCacheCostRow {
+        PhaseCacheCostRow {
+            priced_rows: 0,
+            unpriced_rows: calls,
+            unknown_rows: calls,
+            ..row(phase, 0, 0)
+        }
+    }
+
+    #[test]
+    fn a_dashboard_over_only_unpriced_calls_has_an_unknown_cost() {
+        let dashboard = summarize(&[unpriced("agentic", 2), unpriced("setup", 1)], None);
+        assert_eq!(dashboard.total_cost_usd, None);
+        assert_eq!(dashboard.unpriced_calls, 3);
+        for phase in &dashboard.per_phase_breakdown {
+            assert_eq!(phase.cost_usd, None, "{}", phase.phase);
+        }
+        // No calls at all: nothing known, nothing missing.
+        let empty = summarize(&[], None);
+        assert_eq!((empty.total_cost_usd, empty.unpriced_calls), (None, 0));
+    }
+
+    /// Four calls of $0.0042, one legacy row of 7 cents and one unpriced call
+    /// in one phase; a free phase; a phase of unknown cost.
+    #[test]
+    fn a_dashboard_counts_the_calls_its_cost_leaves_out() {
+        let mut mixed = row("mixed", 16_800, 7);
+        mixed.priced_rows = 5;
+        mixed.unpriced_rows = 1;
+        let dashboard = summarize(&[unpriced("unknown", 2), row("free", 0, 0), mixed], None);
+        assert_eq!(dashboard.total_cost_usd, Some(0.0868));
+        assert_eq!(dashboard.unpriced_calls, 3);
+        let phases: Vec<_> = dashboard
+            .per_phase_breakdown
+            .iter()
+            .map(|p| (p.phase.as_str(), p.cost_usd, p.unpriced_calls))
+            .collect();
+        assert_eq!(
+            phases,
+            [
+                ("mixed", Some(0.0868), 1),
+                ("free", Some(0.0), 0),
+                ("unknown", None, 2),
+            ]
+        );
     }
 }

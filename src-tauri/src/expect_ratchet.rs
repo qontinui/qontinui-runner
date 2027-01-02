@@ -104,7 +104,11 @@ mod tests {
             // 2026-11-06-what-the-fleet-records-and-advertises-matches-what-actually-ran);
             // 523 measured on main before it, 522 after, and the other 6
             // were slack, pinned at the measured count.
-            baseline: 522,
+            // 522 -> 519: `fetch_spend_usd`, `build_model_profile_data` and
+            // `get_phase_cost_with_cache` migrated to try_get (plan
+            // 2027-01-02-generated-workflows-launch-and-cost-totals-keep-fractions-of-a-cent).
+            // 519 measured by this test.
+            baseline: 519,
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
                 ("clippy.toml", "tokio_postgres::Row::get"),

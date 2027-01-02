@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getApiBase } from "@/lib/runner-api";
 import { tracedFetch } from "@/lib/traced-fetch";
 import { LIST_PRICE_EQUIVALENT } from "@/components/cost-control/costProvenance";
+import { formatCostUsd } from "@/lib/cost-format";
 
 // =============================================================================
 // Types
@@ -582,7 +583,7 @@ function StrategiesTab({ strategies }: { strategies: Strategy[] }) {
                     Avg Cost:{" "}
                     {stats.avg_cost_usd == null || !stats.times_selected
                       ? "unknown"
-                      : `$${stats.avg_cost_usd.toFixed(2)} (${LIST_PRICE_EQUIVALENT})`}
+                      : `${formatCostUsd(stats.avg_cost_usd)} (${LIST_PRICE_EQUIVALENT})`}
                   </span>
                 </div>
               )}

@@ -8,6 +8,7 @@
 import { useMemo } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from "recharts";
 import { Layers } from "lucide-react";
+import { formatCostUsd, formatCostWithUnpriced } from "@/lib/cost-format";
 import type { PhaseCostBreakdown } from "./types";
 import { COST_SERIES_LABEL, describeCostFigure } from "./costProvenance";
 
@@ -17,7 +18,9 @@ interface PhaseBreakdownChartProps {
 
 interface ChartData {
   phase: string;
-  cost: number;
+  /** `null` when unknown, which draws no bar. */
+  cost: number | null;
+  unpricedCalls: number;
   inputTokens: number;
   outputTokens: number;
   cacheCreationTokens: number;
@@ -45,7 +48,8 @@ function CustomTooltip({
         <p className="font-semibold text-sm">{d.phase}</p>
         <div className="text-xs text-muted-foreground mt-1 space-y-1">
           <p>
-            Cost: ${d.cost.toFixed(4)} ({d.provenance})
+            Cost: {formatCostWithUnpriced(d.cost, d.unpricedCalls)}
+            {d.cost !== null && ` (${d.provenance})`}
           </p>
           <p>Input: {formatTokenCount(d.inputTokens)}</p>
           <p>Output: {formatTokenCount(d.outputTokens)}</p>
@@ -65,13 +69,14 @@ export function PhaseBreakdownChart({ data }: PhaseBreakdownChartProps) {
         .map((row) => ({
           phase: row.phase,
           cost: row.cost_usd,
+          unpricedCalls: row.unpriced_calls,
           inputTokens: row.input_tokens,
           outputTokens: row.output_tokens,
           cacheCreationTokens: row.cache_creation_tokens,
           cacheReadTokens: row.cache_read_tokens,
           provenance: describeCostFigure(row.cost_provenance),
         }))
-        .sort((a, b) => b.cost - a.cost),
+        .sort((a, b) => (b.cost ?? -1) - (a.cost ?? -1)),
     [data],
   );
 
@@ -105,7 +110,7 @@ export function PhaseBreakdownChart({ data }: PhaseBreakdownChartProps) {
             <XAxis
               type="number"
               tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
-              tickFormatter={(value: number) => `$${value.toFixed(2)}`}
+              tickFormatter={(value: number) => formatCostUsd(value)}
             />
             <YAxis
               type="category"

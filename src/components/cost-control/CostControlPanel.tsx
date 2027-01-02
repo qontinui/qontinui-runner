@@ -17,7 +17,7 @@ import { CircuitBreakerStatus } from "./CircuitBreakerStatus";
 import { AnomalyFeed } from "./AnomalyFeed";
 import { BudgetWarningBanner } from "./BudgetWarningBanner";
 import { CostRecommendations } from "./CostRecommendations";
-import { formatCostUsd } from "@/lib/cost-format";
+import { formatCostUsd, formatCostWithUnpriced } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT, describeCostFigure } from "./costProvenance";
 
 /** Source id → label used in the error banner. */
@@ -156,7 +156,7 @@ export default function CostControlPanel() {
       <div data-tutorial-id="cc-summary-cards" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <MetricCard
           title="Total Cost"
-          value={formatCostUsd(dashboard?.total_cost_usd)}
+          value={formatCostWithUnpriced(dashboard?.total_cost_usd, dashboard?.unpriced_calls)}
           subtitle={totalCostSubtitle}
           icon={DollarSign}
         />

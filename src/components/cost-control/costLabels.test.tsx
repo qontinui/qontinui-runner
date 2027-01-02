@@ -68,5 +68,9 @@ describe("cost panel labels", () => {
     };
     const html = renderToStaticMarkup(<BudgetWarningBanner warnings={[warning]} />);
     expect(html).toContain(`$4.00 / $5.00 (${LIST_PRICE_EQUIVALENT})`);
+    const small = { ...warning, total_cost_usd: 0.0042, budget_limit_usd: 0.005 };
+    expect(renderToStaticMarkup(<BudgetWarningBanner warnings={[small]} />)).toContain(
+      "$0.0042 / $0.0050",
+    );
   });
 });

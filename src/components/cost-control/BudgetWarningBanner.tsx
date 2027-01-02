@@ -6,6 +6,7 @@
 
 import { useState } from "react";
 import { AlertTriangle, X } from "lucide-react";
+import { formatCostUsd } from "@/lib/cost-format";
 import type { BudgetWarningEvent } from "./types";
 import { LIST_PRICE_EQUIVALENT } from "./costProvenance";
 
@@ -31,7 +32,7 @@ export function BudgetWarningBanner({ warnings }: BudgetWarningBannerProps) {
         </p>
         <p className="text-xs text-muted-foreground mt-1">{latest.message}</p>
         <p className="text-xs text-muted-foreground mt-0.5">
-          ${latest.total_cost_usd.toFixed(2)} / ${latest.budget_limit_usd.toFixed(2)} (
+          {formatCostUsd(latest.total_cost_usd)} / {formatCostUsd(latest.budget_limit_usd)} (
           {LIST_PRICE_EQUIVALENT})
         </p>
         {visible.length > 1 && (

@@ -9,6 +9,7 @@
 import { Lightbulb, TrendingDown, CheckCircle2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useQuery } from "@tanstack/react-query";
+import { formatCostUsd } from "@/lib/cost-format";
 import type { CostDashboard } from "./types";
 import { LIST_PRICE_EQUIVALENT } from "./costProvenance";
 
@@ -96,21 +97,22 @@ function deriveInsights(dashboard: CostDashboard | null): CostInsight[] {
     });
   }
 
-  // Identify the most expensive phase
-  if (dashboard.per_phase_breakdown.length > 1) {
-    const sorted = [...dashboard.per_phase_breakdown].sort((a, b) => b.cost_usd - a.cost_usd);
-    const top = sorted[0];
-    const totalCost = dashboard.total_cost_usd;
-    if (totalCost > 0) {
-      const fraction = top.cost_usd / totalCost;
-      if (fraction > 0.6) {
-        insights.push({
-          id: "phase-dominant",
-          title: `"${top.phase}" phase dominates spending`,
-          description: `The ${top.phase} phase accounts for ${(fraction * 100).toFixed(0)}% of total cost ($${top.cost_usd.toFixed(4)}, ${LIST_PRICE_EQUIVALENT}). Optimizing prompts or using a cheaper model for this phase could yield significant savings.`,
-          severity: "info",
-        });
-      }
+  // Identify the most expensive phase, among those of known cost
+  const totalCost = dashboard.total_cost_usd;
+  if (dashboard.per_phase_breakdown.length > 1 && totalCost !== null && totalCost > 0) {
+    const top = dashboard.per_phase_breakdown.reduce((a, b) =>
+      (b.cost_usd ?? 0) > (a.cost_usd ?? 0) ? b : a,
+    );
+    const fraction = (top.cost_usd ?? 0) / totalCost;
+    if (fraction > 0.6) {
+      // With unpriced calls about, the total is only the part that is known.
+      const total = dashboard.unpriced_calls > 0 ? "the known cost" : "total cost";
+      insights.push({
+        id: "phase-dominant",
+        title: `"${top.phase}" phase dominates spending`,
+        description: `The ${top.phase} phase accounts for ${(fraction * 100).toFixed(0)}% of ${total} (${formatCostUsd(top.cost_usd)}, ${LIST_PRICE_EQUIVALENT}). Optimizing prompts or using a cheaper model for this phase could yield significant savings.`,
+        severity: "info",
+      });
     }
   }
 
@@ -119,7 +121,7 @@ function deriveInsights(dashboard: CostDashboard | null): CostInsight[] {
     insights.push({
       id: "cache-savings-good",
       title: "Cache savings are working well",
-      description: `You've saved an estimated $${dashboard.cache_savings_usd.toFixed(2)} (${LIST_PRICE_EQUIVALENT}) through prompt caching with a ${(dashboard.cache_hit_rate * 100).toFixed(0)}% hit rate. Keep prompt structures stable to maintain these savings.`,
+      description: `You've saved an estimated ${formatCostUsd(dashboard.cache_savings_usd)} (${LIST_PRICE_EQUIVALENT}) through prompt caching with a ${(dashboard.cache_hit_rate * 100).toFixed(0)}% hit rate. Keep prompt structures stable to maintain these savings.`,
       severity: "info",
     });
   }

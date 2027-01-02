@@ -50,7 +50,10 @@ export interface CostProvenance {
 }
 
 export interface CostDashboard {
-  total_cost_usd: number;
+  /** Sum over the calls of known cost; `null` when there are none. */
+  total_cost_usd: number | null;
+  /** Calls of unknown cost, which `total_cost_usd` does not include. */
+  unpriced_calls: number;
   cost_provenance: CostProvenance;
   total_tokens: number;
   cache_hit_rate: number;
@@ -65,7 +68,10 @@ export interface PhaseCostBreakdown {
   output_tokens: number;
   cache_creation_tokens: number;
   cache_read_tokens: number;
-  cost_usd: number;
+  /** Sum over the calls of known cost; `null` when there are none. */
+  cost_usd: number | null;
+  /** Calls of unknown cost, which `cost_usd` does not include. */
+  unpriced_calls: number;
   cost_provenance: CostProvenance;
 }
 
