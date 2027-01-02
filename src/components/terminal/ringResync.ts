@@ -98,6 +98,10 @@ export interface RingResyncHost {
    * stream where the loss sits.
    */
   outputLost(): void;
+  /** A pass begins. Nothing may change the pane's size until it has ended. */
+  began(): void;
+  /** A pass has ended, however it went. The next one, or the paint, has begun by then. */
+  ended(): void;
   /**
    * The pane is filled and shown, so {@link pictureLost} can paint it. If not,
    * the pane stays behind, and is painted once it is.
@@ -306,6 +310,7 @@ export class RingResync {
       return;
     }
     stream.resyncInFlight = true;
+    host.began();
     // Set only on the one exit that PROVES the pane is caught up: a replay
     // that covered every dropped byte AND left no held chunk behind a hole.
     // Every other exit (a rejected fetch, an empty ring, a replay that stopped
@@ -408,6 +413,7 @@ export class RingResync {
         this.againRequested = false;
         host.pictureLost();
       }
+      host.ended();
     }
   }
 }

@@ -59,6 +59,8 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
     noteResynced: vi.fn(() => true),
     noteResyncFailed: vi.fn(() => log.push("failed")),
     outputLost: vi.fn(() => log.push("lost")),
+    began: vi.fn(),
+    ended: vi.fn(),
     mayPaint: vi.fn(() => false),
     pictureLost: vi.fn(() => log.push("paint")),
     flushStaged: vi.fn(() => {

@@ -155,14 +155,16 @@ class Runner {
     // The runner's grid only cuts or pads at a new size; the program corrects
     // that with what it prints next.
     const { cells, cursor, cols: had } = this.snapshot();
+    // Rows below the cursor go first, then those at the top.
+    const gone = Math.max(0, cursor.row + 1 - rows);
     const blank = { c: " ", fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, a: 0 };
     this.wrongGrid = {
       cells: Array.from({ length: rows * cols }, (_, i) => {
         const col = i % cols;
-        return (col < had && cells[Math.floor(i / cols) * had + col]) || blank;
+        return (col < had && cells[(gone + Math.floor(i / cols)) * had + col]) || blank;
       }),
       cursor: {
-        row: Math.min(cursor.row, rows - 1),
+        row: cursor.row - gone,
         col: Math.min(cursor.col, cols - 1),
         visible: true,
       },
@@ -1288,8 +1290,122 @@ describe("a pane shows what a terminal shows that was open all along", () => {
       }
       await vi.waitFor(() => expect(asked).toBe(true));
       await new Promise((resolve) => setTimeout(resolve, 250));
-      const sizeOf = ({ cols, rows }: Terminal) => ({ cols, rows });
       expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]);
+    });
+
+    const sizeOf = ({ cols, rows }: Terminal) => ({ cols, rows });
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    /**
+     * A filled pane is hidden, loses output, and is shown with `resized` as its box.
+     * `slow` waits in front of the answer to its next reads of the ring.
+     */
+    async function revealResized(resized: Size, slow: () => Promise<unknown>) {
+      const host = new Runner(nothing);
+      const box = { cols: COLS, rows: ROWS };
+      await host.print(print(steps(0, 60)));
+      const { term, added, show } = await openPane(host, box);
+      await show(false);
+      (await host.print(print(steps(60, 72))))();
+      host.ringStart = host.printed.length - 30;
+      Object.assign(box, resized);
+      const ring = host.ring.bind(host);
+      let waited = false;
+      host.ring = async () => {
+        const read = await ring();
+        if (!waited) await slow();
+        waited = true;
+        return read;
+      };
+      await show(true);
+      watchers.forEach((tell) => tell());
+      return { host, term, added };
+    }
+
+    it.each([
+      ["more rows", { cols: COLS, rows: ROWS + 20 }],
+      ["fewer rows", { cols: COLS, rows: ROWS - 12 }],
+      ["fewer columns", { cols: 60, rows: ROWS }],
+    ])("keeps each line once when its box has %s and the ring comes late", async (_, resized) => {
+      const { host, term } = await revealResized(resized, () => pause(120));
+      await pause(70);
+      expect([term, host.screen].map(sizeOf), "no fit yet").toEqual(
+        Array(2).fill({ cols: COLS, rows: ROWS }),
+      );
+      await vi.waitFor(() => expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]));
+      expect(linesOf(term)).toEqual(steps(0, 72));
+    });
+
+    it.each([
+      ["no ring comes", () => Promise.reject(new Error("no ring"))],
+      ["the ring never comes", () => new Promise(() => {})],
+    ])("gets the size of its box when %s", { timeout: 15_000 }, async (_, slow) => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const resized = { cols: 120, rows: 30 };
+      const { host, term } = await revealResized(resized, slow);
+      await vi.waitFor(() => expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]), {
+        timeout: 8_000,
+      });
+    });
+
+    it("lets a fit wait for a picture that is on its way", async () => {
+      const host = new Runner(nothing);
+      const box = { cols: COLS, rows: ROWS };
+      const resized = { cols: 120, rows: 30 };
+      await host.print(print(steps(0, 60)));
+      host.ringStart = print(steps(0, 40)).length;
+      const { backend, term } = backendFor(host, box);
+      pane.backend = backend;
+      pane.invoke = (cmd, args) => host.invoke(cmd, args);
+      const show = (visible: boolean) =>
+        act(async () =>
+          root.render(<TerminalInstance terminalId="t" visible={visible} pageId="page" />),
+        );
+      await show(false);
+      await vi.waitFor(() => expect(screenOf(term).join("")).not.toBe(""));
+      await pause(100);
+      // Nothing was missed, so it asks for the picture alone.
+      const { ringReads } = host;
+      const seen: Size[] = [];
+      host.around.meanwhile = async () => {
+        Object.assign(box, resized);
+        watchers.forEach((tell) => tell());
+        await pause(90);
+        seen.push(sizeOf(term), sizeOf(host.screen));
+      };
+      await show(true);
+      await vi.waitFor(() => expect(sizeOf(term)).toEqual(resized));
+      expect(seen).toEqual(Array(2).fill({ cols: COLS, rows: ROWS }));
+      expect(host.ringReads).toBe(ringReads);
+    });
+
+    it("lets the first fit wait for output that it had to ask for again", async () => {
+      const host = new Runner({
+        ...nothing,
+        before: print(steps(60, 65)),
+        after: print(steps(65, 70)),
+        skipped: true,
+      });
+      await host.print(print(steps(0, 60)));
+      const resized = { cols: 120, rows: 30 };
+      const { backend, term } = backendFor(host, resized);
+      pane.backend = backend;
+      pane.invoke = (cmd, args) => host.invoke(cmd, args);
+      const ring = host.ring.bind(host);
+      const seen: Size[] = [];
+      host.ring = async () => {
+        const read = await ring();
+        // The mount's own, the one in front of the picture, and the one behind it.
+        if (host.ringReads === 3) {
+          await pause(90);
+          seen.push(sizeOf(term), sizeOf(host.screen));
+        }
+        return read;
+      };
+      await act(async () => root.render(<TerminalInstance terminalId="t" visible pageId="page" />));
+      await vi.waitFor(() => expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]));
+      expect(seen).toEqual(Array(2).fill({ cols: COLS, rows: ROWS }));
+      expect(linesOf(term)).toEqual(steps(0, 70));
     });
 
     /** Mount a pane that stays hidden, and has a box. */

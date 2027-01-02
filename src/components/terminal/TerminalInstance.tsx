@@ -254,6 +254,9 @@ const DEAD_TERMINAL_SCROLLBACK = 2000;
 const EXIT_LOOK_MS = 20;
 const EXIT_LOOKS = 500;
 
+/** How long a filled pane holds its size back for what it asked the runner for. */
+const PICTURE_WAIT_MS = 5_000;
+
 /**
  * Title-poll cadence for a pane in the hidden ("quiet") visibility tier.
  *
@@ -556,12 +559,19 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
     // Debounced fit — coalesce rapid resize events
     const fitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-    /** What the pane shows is being written at the program's size. A fit follows. */
-    const fitHeldRef = useRef(true);
+    /**
+     * `held` while the pane is filled at the program's size: a fit would turn
+     * the lines of the pane and those of the runner's picture differently. `asked`
+     * when one came meanwhile.
+     */
+    const fitRef = useRef({ held: true, asked: false });
     const fitTerminal = useCallback(() => {
       if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
       fitTimerRef.current = setTimeout(() => {
-        if (fitHeldRef.current) return;
+        if (fitRef.current.held) {
+          fitRef.current.asked = true;
+          return;
+        }
         const backend = backendRef.current;
         if (!backend || !containerRef.current) return;
         // Skip resize when container is hidden (e.g., compact mode) to avoid
@@ -591,7 +601,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       const container = containerRef.current;
 
       let disposed = false;
-      fitHeldRef.current = true;
+      fitRef.current = { held: true, asked: false };
       const disposables: Array<{ dispose(): void }> = [];
       let outputUnsub: (() => void) | null = null;
       let ackTimer: ReturnType<typeof setInterval> | null = null;
@@ -863,19 +873,44 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let paintOwed = true;
       /** What the pane shows is being replaced. */
       let painting = false;
+      /** The mount is through. */
+      let ready = false;
+      /** Let the fits go on once nothing fills the pane any more. */
+      const releaseFit = () => {
+        // By now the hold belongs to the next mount.
+        if (disposed || !ready || painting || stream.resyncInFlight) return;
+        const { asked } = fitRef.current;
+        fitRef.current = { held: false, asked: false };
+        if (asked) fitTerminal();
+      };
+      /** A resync holds the fits, but not for ever: its ring may never come. */
+      let resyncHold: ReturnType<typeof setTimeout> | undefined;
+      const resyncBegan = () => {
+        fitRef.current.held = true;
+        clearTimeout(resyncHold);
+        resyncHold = setTimeout(() => {
+          if (disposed || !ready || painting) return;
+          fitRef.current.held = false;
+          if (fitRef.current.asked) fitTerminal();
+        }, PICTURE_WAIT_MS);
+      };
+      const resyncEnded = () => {
+        if (stream.resyncInFlight) return;
+        clearTimeout(resyncHold);
+        releaseFit();
+      };
       const beginPaint = () => {
         painting = true;
-        fitHeldRef.current = true;
+        fitRef.current.held = true;
         stream.holdForPaint();
       };
       /** However it went. The pane's own size comes last, as when it is mounted. */
       const endPaint = (gridPaint: GridPaint) => {
         painting = false;
-        // By now the hold belongs to the next mount.
         if (disposed) return;
-        fitHeldRef.current = false;
+        fitRef.current.asked = true;
         settlePaint(gridPaint);
-        fitTerminal();
+        releaseFit();
       };
       /** Nothing is dropped any more: a hidden pane drops output, but not once there is none. */
       const dropsNothing = () => visibleRef.current || exitedRef.current !== null;
@@ -944,6 +979,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         noteResynced: (through) => paneService.noteResynced(through),
         noteResyncFailed: () => paneService.noteResyncFailed(),
         outputLost: () => shellMarks.outputLost(),
+        began: resyncBegan,
+        ended: resyncEnded,
         mayPaint,
         pictureLost: () => void paintAgain(),
         flushStaged: () => flushCoalesced(),
@@ -1098,8 +1135,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
       };
 
-      /** The mount is through. */
-      let ready = false;
       /** Where the output of the ended program ended. */
       let outputEnd = 0;
       let endShown = false;
@@ -1862,10 +1897,15 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // The pane's own size comes last. What was written so far belongs to the
         // program's size, so it is parsed first. A size that differs tells the
         // program to redraw, and its output follows live.
+        // Behind a resync that is under way, the last fit does it.
         if (bootstrapPlan.resize) {
           flushCoalesced();
           await allParsed(backend);
           if (disposed) return;
+        }
+        if (stream.resyncInFlight || painting) {
+          fitRef.current.asked = true;
+        } else if (bootstrapPlan.resize) {
           try {
             backend.fit();
             // Refuse to ship a tiny resize that would wipe the grid: Claude's TUI
@@ -1898,7 +1938,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
 
         ready = true;
-        fitHeldRef.current = false;
+        releaseFit();
         note({ ready: true });
         if (exitedRef.current) void showEnd();
         if (stream.isWithoutHistory) void history?.then(fillLate);
@@ -1944,6 +1984,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         paneService.dispose();
         if (paneServiceRef.current === paneService) paneServiceRef.current = null;
         if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
+        clearTimeout(resyncHold);
         if (wheelScrollOverride) {
           container.removeEventListener("wheel", wheelScrollOverride, { capture: true });
         }
