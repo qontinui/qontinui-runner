@@ -102,6 +102,11 @@ export interface GridSnapshot extends ScreenState {
   pen: GridPen;
   /** The screen that comes back when the program leaves the alternate one. */
   normal?: ScreenState;
+  /**
+   * For the last lines that left the top of the normal screen, at most one
+   * screen of them, where in the output that happened.
+   */
+  scrolled_at?: number[];
 }
 
 // ---- Internals -----------------------------------------------------------

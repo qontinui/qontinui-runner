@@ -274,6 +274,8 @@ export interface ITerminalBackend {
   readonly cols: number;
   /** Current row count. */
   readonly rows: number;
+  /** The cursor's row on the screen, as far as the output is parsed. */
+  readonly cursorRow: number;
 
   // -- Scrolling ------------------------------------------------------------
   scrollToBottom(): void;

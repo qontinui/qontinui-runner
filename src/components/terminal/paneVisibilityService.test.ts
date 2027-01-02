@@ -621,7 +621,7 @@ describe("mountBootstrapPlan — a pane mounted hidden neither resizes nor paint
   it("TerminalInstance gates its bootstrap resize and paint on the plan", () => {
     const source = readFileSync(resolve(__dirname, "./TerminalInstance.tsx"), "utf8");
     expect(source).toMatch(
-      /const bootstrapPlan = mountBootstrapPlan\(\{\s*hasLayout: laidOut,\s*visible: visibleRef\.current,\s*behind: paneService\.behind,\s*\}\);/,
+      /const plan = \(\) =>\s*mountBootstrapPlan\(\{\s*hasLayout: laidOut,\s*visible: visibleRef\.current,\s*behind: paneService\.behind,\s*\}\);\s*const bootstrapPlan = plan\(\);/,
     );
     expect(source).toContain("if (bootstrapPlan.resize) {");
     expect(source).toContain("if (bootstrapPlan.paint) {");

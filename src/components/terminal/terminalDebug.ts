@@ -20,7 +20,7 @@
 export interface PaintGridLogEntry {
   terminalId: string;
   /** Which paint fired it: the mount-gap bootstrap or the reconnect bootstrap. */
-  reason: "mount-bootstrap" | "reconnect-bootstrap";
+  reason: "mount-bootstrap" | "reconnect-bootstrap" | "overrun";
   /** Whether the snapshot reported the alt screen (DEC ?1049h) was active. */
   altScreen: boolean;
   /** Whether the paint was actually applied (false = hard-skipped on alt-screen). */

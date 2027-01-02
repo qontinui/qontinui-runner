@@ -9,7 +9,7 @@
 import { describe, it, expect, vi } from "vitest";
 import type { ScrollbackRingWindow } from "./backends/types";
 import { PaneOutputStream } from "./paneOutputStream";
-import { RingResync, type RingResyncHost } from "./ringResync";
+import { RingResync, type RingResyncHost, type ShownByGrid } from "./ringResync";
 import { RESYNC_INCOMPLETE_MARKER } from "./scrollbackReplay";
 import { RunnerGate, chunk, paneWriter } from "./__fixtures__/runnerGateModel.testkit";
 
@@ -32,7 +32,7 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
   const log: string[] = [];
   const written: Array<Uint8Array | string> = [];
   let readIndex = 0;
-  const state = { disposed: false };
+  const state = { disposed: false, screen: { rows: 24, cursorRow: 23, usedRows: 23 } };
   const host = {
     isDisposed: () => state.disposed,
     backend: () => ({
@@ -53,11 +53,14 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
         );
         written.push(data);
       },
+      screen: async () => state.screen,
     }),
     noteRingReplay: vi.fn(),
     noteResynced: vi.fn(() => true),
     noteResyncFailed: vi.fn(() => log.push("failed")),
     outputLost: vi.fn(() => log.push("lost")),
+    mayPaint: vi.fn(() => false),
+    pictureLost: vi.fn(() => log.push("paint")),
     flushStaged: vi.fn(() => {
       log.push("flush");
       writer.queue.flush(writer.sink);
@@ -71,6 +74,9 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
   const resync = new RingResync(stream, host, 3);
   return { gate, writer, stream, requestResync, host, log, written, resync, state };
 }
+
+/** The grid's answer: 24 lines or more have left the screen since. */
+const shown: ShownByGrid = { scrolled_at: Array<number>(24).fill(3_500) };
 
 describe("RingResync", () => {
   it("replays exactly the missed window and reopens the gate through the ring read", async () => {
@@ -165,11 +171,28 @@ describe("RingResync", () => {
     const h = setup([async () => ring(3_000, 5_000)]);
     h.stream.receive(chunk(0, 1_000));
     h.writer.settle();
+    h.resync.paintFailed();
     await h.resync.run();
     expect(h.host.outputLost).toHaveBeenCalledTimes(1);
     const lost = h.log.indexOf("lost");
     expect(h.log.indexOf("lost-marker")).toBeLessThan(lost);
     expect(h.log.indexOf("write", lost)).toBeGreaterThan(lost);
+    expect(h.host.pictureLost).not.toHaveBeenCalled();
+  });
+
+  it("leaves lost output to the paint, and writes what it read if none comes", async () => {
+    const h = setup([async () => ring(3_000, 5_000), async () => ring(8_000, 9_000)]);
+    h.stream.receive(chunk(0, 1_000));
+    h.writer.settle();
+    h.host.mayPaint.mockReturnValue(true);
+    await h.resync.run();
+    expect(h.log).toEqual(["read", "paint"]);
+    h.resync.paintFailed();
+    h.stream.paintSettled(false, undefined);
+    expect(h.requestResync).toHaveBeenCalledTimes(1);
+    await h.resync.run();
+    expect(h.log).toEqual(["read", "paint", "lost-marker", "lost", "write"]);
+    expect(h.stream.writtenThrough).toBe(5_000);
   });
 
   it("does not report a loss for a resync that covered every missed byte", async () => {
@@ -178,6 +201,7 @@ describe("RingResync", () => {
     h.writer.settle();
     await h.resync.run();
     expect(h.host.outputLost).not.toHaveBeenCalled();
+    expect(h.host.pictureLost).not.toHaveBeenCalled();
   });
 
   it("reports a spliced resync's loss behind everything it wrote", async () => {
@@ -205,7 +229,7 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
 
   it("takes what never came from the ring, and what follows the snapshot behind the paint", async () => {
     const h = mounting(async () => ring(0, 5_000));
-    await h.resync.writeThrough(4_000);
+    await h.resync.writeThrough(4_000, shown);
     expect(sizes(h.written)).toEqual([3_000]);
     expect(h.stream.writtenThrough).toBe(4_000);
     expect(h.requestResync).not.toHaveBeenCalled();
@@ -215,7 +239,7 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
 
   it("asks for nothing more when the program had printed no more", async () => {
     const h = mounting(async () => ring(0, 4_000));
-    await h.resync.writeThrough(4_000);
+    await h.resync.writeThrough(4_000, shown);
     h.stream.paintSettled(true, 4_000);
     expect(h.requestResync).not.toHaveBeenCalled();
   });
@@ -223,7 +247,7 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
   it("reads no ring for a pane that holds everything the snapshot shows", async () => {
     const h = mounting();
     h.stream.receive(chunk(1_000, 3_500));
-    await h.resync.writeThrough(4_000);
+    await h.resync.writeThrough(4_000, shown);
     expect(h.log).toEqual(["flush"]);
     expect(h.writer.sink.written).toEqual([3_000]);
   });
@@ -233,8 +257,8 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
     h.gate.tryEmit(700);
     h.stream.receive(chunk(1_000, 500));
     h.stream.receive(chunk(3_900, 200)); // behind a hole
-    await h.resync.writeThrough(4_000);
-    expect(h.log).toEqual(["flush", "read", "write"]);
+    await h.resync.writeThrough(4_000, shown);
+    expect(h.log).toEqual(["flush", "read", "write", "flush"]);
     expect(h.writer.sink.written).toEqual([500]);
     expect(sizes(h.written)).toEqual([2_500]);
     // Of the chunk behind the hole, the rest is past the snapshot.
@@ -251,10 +275,10 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
       [6_000, 3_000, null], // past the snapshot: the resync counts from there
     ] as const) {
       const h = mounting(async () => ring(start, 9_000));
-      await h.resync.writeThrough(4_000);
-      expect(h.log).toEqual(["flush", "read", "lost-marker", "lost", ...(rest ? ["write"] : [])]);
-      expect(h.written[0]).toContain(` ${lost} bytes of output were lost`);
-      expect(sizes(h.written.slice(1))).toEqual(rest ? [rest] : []);
+      await h.resync.writeThrough(4_000, shown);
+      expect(h.log.indexOf("lost-marker")).toBeLessThan(h.log.indexOf("lost"));
+      expect(h.written.join("")).toContain(` ${lost} bytes of output were lost`);
+      expect(sizes(h.written.filter((w) => typeof w !== "string"))).toEqual(rest ? [rest] : []);
       expect(h.stream.writtenThrough).toBe(4_000);
     }
   });
@@ -269,7 +293,7 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
         if (left-- > 0) throw new Error("ipc down");
         return ring(0, 5_000);
       });
-      await h.resync.writeThrough(4_000);
+      await h.resync.writeThrough(4_000, shown);
       expect(h.log.filter((l) => l === "read")).toHaveLength(3);
       expect(h.host.warn).toHaveBeenCalledTimes(failures);
       expect(sizes(h.written)).toEqual(writes);
@@ -280,7 +304,7 @@ describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
   it("does nothing more for a pane that was disposed meanwhile", async () => {
     for (const read of [async () => ring(0, 5_000), () => Promise.reject(new Error("gone"))]) {
       const h = mounting(read);
-      const writing = h.resync.writeThrough(4_000);
+      const writing = h.resync.writeThrough(4_000, shown);
       h.state.disposed = true;
       await writing;
       expect(h.log).toEqual(["flush", "read"]);

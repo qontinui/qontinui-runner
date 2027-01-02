@@ -110,6 +110,8 @@ class Runner {
   /** What the grid's answer says instead of the screen. */
   wrongGrid: Partial<GridSnapshot> = {};
   printed = Buffer.alloc(0);
+  /** For each line that left the top of the normal screen, where in the output that was. */
+  scrolledAt: number[] = [];
   answered = false;
   ringReads = 0;
   /** What the pane wrote to the program. */
@@ -157,6 +159,8 @@ class Runner {
     const data = Buffer.from(text as string);
     this.printed = Buffer.concat([this.printed, data]);
     await write(this.screen, data);
+    const left = this.screen.buffer.normal.baseY - this.scrolledAt.length;
+    this.scrolledAt.push(...Array<number>(Math.max(0, left)).fill(offset));
     return () => {
       if (data.length > 0) pane.onOutput?.({ data: data.toString("base64"), offset });
     };
@@ -214,6 +218,7 @@ class Runner {
       ...gridOf(this.screen),
       alt_since: type === "alternate" ? this.printed.lastIndexOf("\x1b[?1049h") : undefined,
       stream_offset: this.printed.length,
+      scrolled_at: this.scrolledAt.slice(-this.screen.rows),
       ...this.wrongGrid,
     };
   }
@@ -255,6 +260,11 @@ function backendFor(host: Runner, box: Size) {
     get rows() {
       return term.rows;
     },
+    get cursorRow() {
+      return term.buffer.active.cursorY;
+    },
+    getBufferLength: () => term.buffer.active.length,
+    getBufferLine: (y: number) => term.buffer.active.getLine(y)?.translateToString(true) ?? null,
     // Longer than the pane waits before it looks again whether an exit can be told.
     readScrollbackRing: async () => {
       const ring = await host.ring();
@@ -459,6 +469,24 @@ describe("a pane mounted over a program that prints around the grid's answer", (
     }
   });
 
+  it("writes nothing once it is unmounted, though its history could not be read", async () => {
+    const host = new Runner(nothing);
+    const { backend, output, added } = backendFor(host, { cols: COLS, rows: ROWS });
+    let asked = false;
+    backend.readScrollbackRing = async () => {
+      (await host.print("late\r\n"))();
+      await act(async () => root.render(null));
+      asked = true;
+      throw new Error("no ring");
+    };
+    pane.backend = backend;
+    pane.invoke = (cmd, args) => host.invoke(cmd, args);
+    await act(async () => root.render(<TerminalInstance terminalId="t" visible pageId="page" />));
+    await vi.waitFor(() => expect(asked).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect([...output, ...added]).toEqual([]);
+  });
+
   it("tells that the program ended behind the last it printed", async () => {
     for (const skipped of [false, true]) {
       const onExit = vi.fn();
@@ -557,7 +585,7 @@ async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
   await vi.waitFor(() => expect([term.cols, term.rows]).toEqual([box.cols, box.rows]));
   await new Promise((resolve) => setTimeout(resolve, 60));
   await write(term, "");
-  return { term, added };
+  return { term, added, show };
 }
 
 describe("what a program asked its terminal", () => {
@@ -718,6 +746,219 @@ describe("a pane shows what a terminal shows that was open all along", () => {
         await act(async () => root.render(null));
       }
     }
+  });
+
+  describe("when output was lost while it was hidden", () => {
+    const shell = "one\r\ntwo\r\n$ view\r\n";
+    const page = `\x1b[?1049h\x1b[2;38r${wide(0)}\x1b[9;1H${wide(8)}`;
+    const back = "\x1b[?1049lback\r\n$ ";
+
+    /** A pane that is hidden while `hidden` is printed, of which the ring keeps the end. */
+    async function reveal(history: string, hidden: string) {
+      const host = new Runner(nothing);
+      await host.print(history);
+      const { term, added, show } = await openPane(host, { cols: COLS, rows: ROWS });
+      await show(false);
+      (await host.print(hidden))();
+      host.ringStart = host.printed.length - 30;
+      await show(true);
+      return { host, term, added };
+    }
+
+    it.each([
+      ["on the normal screen", shell, `${log.history}\x1b[4;5H\x1b[31mhere`],
+      ["in a full-screen program", shell + page, `${log.history}\x1b[2J\x1b[4;5H\x1b[31mhere`],
+      ["in one that began meanwhile", shell, `${page}${log.history}\x1b[4;5H\x1b[31mhere`],
+    ])("%s", async (_, history, hidden) => {
+      const { host, term } = await reveal(history, hidden);
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+      (await host.print(`.${back}`))();
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+    });
+
+    /** The lines it has, without the notice. */
+    const linesOf = (term: Terminal) =>
+      allOf(term).lines.filter((line) => line !== "" && !line.includes("[qontinui]"));
+    const steps = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => `step ${from + i}`);
+    const print = (lines: string[]) => lines.map((line) => `${line}\r\n`).join("");
+
+    it.each([
+      // The pane had 40 rows, 39 of them lines: none that left the screen is missing.
+      ["few lines, and the screen was full", 60, 12, 0],
+      ["few lines, and the screen was not", 20, 30, 0],
+      ["a screen and more", 60, 100, 100 - 39],
+      ["more than the rest of the screen", 5, 60, 60 - 39],
+    ])("keeps each line once: %s", async (_, before, hidden, gone) => {
+      const { host, term, added } = await reveal(
+        print(steps(0, before)),
+        print(steps(before, before + hidden)),
+      );
+      const kept = [...steps(0, before), ...steps(before + gone, before + hidden)];
+      await vi.waitFor(() => expect(linesOf(term)).toEqual(kept));
+      expect(added.join("").includes("bytes of output were lost")).toBe(gone > 0);
+      // It goes on in step: each later line leaves the screen once.
+      const more = steps(200, 250);
+      (await host.print(print(more)))();
+      await vi.waitFor(() => expect(linesOf(term)).toEqual([...kept, ...more]));
+      expect(gridOf(term)).toEqual(gridOf(host.screen));
+    });
+
+    it("keeps what the ring still had when the pane asked for it", async () => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      const { term, show } = await openPane(host, { cols: COLS, rows: ROWS });
+      await show(false);
+      (await host.print(print(steps(60, 160))))();
+      // It still has the last ten lines. By the time the grid answers, it has others.
+      host.ringStart = host.printed.length - print(steps(150, 160)).length;
+      host.around.before = print(steps(160, 260));
+      host.around.meanwhile = () => {
+        host.around.before = "";
+        host.ringStart = host.printed.length - 30;
+      };
+      await show(true);
+      await vi.waitFor(() => expect(linesOf(term)).toEqual([...steps(0, 60), ...steps(150, 260)]));
+    });
+
+    /** Mount a pane that stays hidden, and has a box. */
+    async function mountHidden(host: Runner) {
+      const { backend, term, added } = backendFor(host, { cols: COLS, rows: ROWS });
+      pane.backend = backend;
+      pane.invoke = (cmd, args) => host.invoke(cmd, args);
+      const show = (visible: boolean) =>
+        act(async () => {
+          root.render(<TerminalInstance terminalId="t" visible={visible} pageId="page" />);
+        });
+      await show(false);
+      await vi.waitFor(() => expect(screenOf(term).join("")).not.toBe(""));
+      return { term, added, show };
+    }
+
+    it("when it was mounted hidden, and the beginning of the output is gone", async () => {
+      const host = new Runner(nothing);
+      await host.print(`${shell}${page}\x1b[20;5Hhere`);
+      host.ringStart = host.printed.length - 10;
+      const { term } = await openPane(host, { cols: COLS, rows: ROWS }, { shownLater: true });
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+      (await host.print(`.${back}`))();
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+    });
+
+    it.each([
+      [25, 0],
+      // More than a screen: what the pane did not get is gone.
+      [100, 100 - 39],
+    ])("keeps each line of a pane that began in the middle: %i", async (hidden, gone) => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      host.ringStart = print(steps(0, 40)).length;
+      const { term, added, show } = await mountHidden(host);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      (await host.print(print(steps(60, 60 + hidden))))();
+      host.ringStart = host.printed.length - 30;
+      await show(true);
+      const kept = [...steps(40, 60), ...steps(60 + gone, 60 + hidden)];
+      await vi.waitFor(() => expect(linesOf(term)).toEqual(kept));
+      expect(added.join("").includes("bytes of output were lost")).toBe(gone > 0);
+    });
+
+    it("paints once when it is shown before it is ready", async () => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      host.ringStart = print(steps(0, 40)).length;
+      const box = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(0);
+      const { term, added, show } = await mountHidden(host);
+      let ready: (() => void) | undefined;
+      let asked = 0;
+      pane.invoke = async (cmd, args) => {
+        if (cmd === "terminal_resize" && !ready) {
+          await new Promise<void>((resolve) => (ready = resolve));
+        }
+        const answer = await host.invoke(cmd, args);
+        if (cmd === "terminal_get_grid") {
+          asked++;
+          ready?.();
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        return answer;
+      };
+      // It drops this. So it is not painted when it gets its box, but later.
+      (await host.print(print(steps(60, 85))))();
+      box.mockReturnValue(1_600);
+      await show(true);
+      await vi.waitFor(() => expect(ready).toBeDefined(), { timeout: 2_000 });
+      host.ringStart = host.printed.length - 30;
+      (await host.print("here"))();
+      await vi.waitFor(() => expect(linesOf(term)).toEqual([...steps(40, 85), "here"]));
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(asked).toBe(1);
+      expect(added.join("").split("\x1b[?7l")).toHaveLength(2);
+    });
+
+    it("when it has no box yet", async () => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(0);
+      const { backend, term } = backendFor(host, { cols: COLS, rows: ROWS });
+      pane.backend = backend;
+      pane.invoke = (cmd, args) => host.invoke(cmd, args);
+      await act(async () => root.render(<TerminalInstance terminalId="t" visible pageId="page" />));
+      await vi.waitFor(() => expect(screenOf(term).join("")).not.toBe(""));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await host.print(print(steps(60, 160)));
+      host.ringStart = host.printed.length - 30;
+      (await host.print("here"))();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1_600);
+      const kept = [...steps(0, 60), ...steps(121, 160), "here"];
+      await vi.waitFor(() => expect(linesOf(term)).toEqual(kept), { timeout: 2_000 });
+      expect(allOf(term).lines.join(" ")).toContain("bytes of output were lost");
+    });
+
+    it("when the first it could read of the output began in the middle", async () => {
+      const host = new Runner({ ...nothing, before: print(steps(0, 100)), skipped: true });
+      host.around.meanwhile = () => {
+        host.around.before = "";
+        host.ringStart = host.printed.length - 30;
+      };
+      const { term, added } = await openPane(host, { cols: COLS, rows: ROWS });
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+      // It had nothing that could be lost.
+      expect(added.join("")).not.toContain("bytes of output were lost");
+    });
+
+    it("when it was hidden again before it was painted", async () => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      const { term, added, show } = await openPane(host, { cols: COLS, rows: ROWS });
+      await show(false);
+      (await host.print(print(steps(60, 160))))();
+      host.ringStart = host.printed.length - 30;
+      host.around.meanwhile = async () => {
+        host.around.meanwhile = undefined;
+        await show(false);
+        (await host.print(print(steps(160, 260))))();
+        host.ringStart = host.printed.length - 30;
+      };
+      await show(true);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      const notices = () => added.join("").split("bytes of output were lost").length - 1;
+      expect(notices()).toBe(1);
+      await show(true);
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+      expect(linesOf(term).slice(-39)).toEqual(steps(221, 260));
+      expect(new Set(linesOf(term)).size).toBe(linesOf(term).length);
+    });
+
+    it("in a program whose whole output is still there, which is not painted", async () => {
+      const next = `${back}${log.history}\x1b[?1049h\x1b[3Hnext`;
+      const { host, term, added } = await reveal(shell + page, next);
+      await vi.waitFor(() => expect(screenOf(term)).toEqual(screenOf(host.screen)));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(added.join("").split("bytes of output were lost")).toHaveLength(2);
+      expect(added.join(""), "no paint").not.toContain("\x1b[?7l");
+    });
   });
 
   it("over recordings of Claude Code, wherever it is mounted", { timeout: 60_000 }, async () => {

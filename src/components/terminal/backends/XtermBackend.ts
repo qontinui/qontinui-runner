@@ -391,6 +391,10 @@ export class XtermBackend implements ITerminalBackend {
     return this.term.rows;
   }
 
+  get cursorRow(): number {
+    return this.term.buffer.active.cursorY;
+  }
+
   scrollToBottom(): void {
     this.term.scrollToBottom();
   }

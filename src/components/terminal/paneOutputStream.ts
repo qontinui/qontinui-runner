@@ -90,7 +90,9 @@ export class PaneOutputStream {
    * From here through {@link writtenThrough} the pane has every byte, parsed in
    * order. `null` while that is not known: its history could not be read.
    */
-  completeFrom: number | null = null;
+  private completeFrom: number | null = null;
+  /** The pane was painted since {@link completeFrom}. */
+  private painted = false;
   /** Exclusive end of the last chunk observed. `null` means there is no baseline yet. */
   nextExpectedOffset: number | null = null;
 
@@ -165,7 +167,7 @@ export class PaneOutputStream {
    * replays from `writtenThrough`, so it starts exactly where this ring ended.
    */
   applyMountRing(endOffset: number, startOffset: number): void {
-    this.completeFrom = startOffset;
+    this.beginsAt(startOffset);
     this.replayedThrough = endOffset;
     this.writtenThrough = Math.max(this.writtenThrough, endOffset);
     this.nextExpectedOffset = Math.max(this.nextExpectedOffset ?? 0, endOffset);
@@ -198,6 +200,7 @@ export class PaneOutputStream {
    *
    * Its handler was registered before the mount ring was read, so what the
    * snapshot shows is in the pane, held here, on its way here, or was never sent.
+   * So it is for a pane that paints again because output was lost.
    */
   holdForPaint(): void {
     this.awaitingPaint = true;
@@ -319,6 +322,22 @@ export class PaneOutputStream {
     this.resyncDeferred = true;
   }
 
+  /** What is in front of `offset` is not in the pane: it was lost, or never read. */
+  beginsAt(offset: number | null): void {
+    this.completeFrom = offset;
+    this.painted = false;
+  }
+
+  /** The pane's cursor is in the row in which the program has it. */
+  get inStep(): boolean {
+    return this.hasBeginning || this.painted;
+  }
+
+  /** The pane was given the output from its very beginning, with no gap. */
+  get hasBeginning(): boolean {
+    return this.completeFrom === 0;
+  }
+
   /**
    * Whether the pane's own terminal knows the whole picture that a snapshot at
    * `snapshotOffset` shows: it has parsed all output, or all since the program
@@ -328,7 +347,7 @@ export class PaneOutputStream {
   knowsPicture(snapshotOffset: number, altSince: number | undefined): boolean {
     const from = this.completeFrom;
     if (from === null || this.writtenThrough < snapshotOffset) return false;
-    return from === 0 || (altSince !== undefined && altSince >= from);
+    return this.hasBeginning || (altSince !== undefined && altSince >= from);
   }
 
   /**
@@ -373,7 +392,8 @@ export class PaneOutputStream {
     if (painted && snapshotOffset !== undefined) {
       const behind = Math.max(0, this.writtenThrough - snapshotOffset);
       const skipped = Math.max(0, snapshotOffset - this.writtenThrough);
-      if (skipped > 0) this.completeFrom = snapshotOffset;
+      if (skipped > 0) this.beginsAt(snapshotOffset);
+      this.painted = true;
       this.replayedThrough = snapshotOffset;
       this.writtenThrough = snapshotOffset;
       // `nextExpectedOffset` tracks what the runner has SENT, not what the
@@ -424,7 +444,7 @@ export class PaneOutputStream {
     const rest = this.held;
     this.held = [];
     for (const c of rest) {
-      if (isEmissionGap(this.writtenThrough, c.offset)) this.completeFrom = c.offset ?? null;
+      if (isEmissionGap(this.writtenThrough, c.offset)) this.beginsAt(c.offset ?? null);
       this.queue.stageChunk(c, this.replayedThrough);
       this.advanceWritten(c);
     }
@@ -438,7 +458,7 @@ export class PaneOutputStream {
    * it lets the ordinary gap detection pull it back.
    */
   reanchor(endOffset: number, startOffset: number): void {
-    this.completeFrom = startOffset;
+    this.beginsAt(startOffset);
     this.replayedThrough = endOffset;
     this.writtenThrough = endOffset;
     this.nextExpectedOffset = endOffset;

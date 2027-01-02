@@ -6,6 +6,7 @@
 //! a single write — no byte-stream replay, no scroll-off ambiguity.
 //! See `plans/terminal-grid-snapshot.md` for the full design.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -164,6 +165,12 @@ pub struct Grid {
     /// bytes the paint already contains, and can feed the rest to a fresh
     /// parser from a clean boundary. Set via [`Grid::absorb_stream`].
     stream_end: u64,
+    /// Exclusive end of all absorbed bytes, an open sequence included: where
+    /// the next read starts.
+    read_end: u64,
+    /// For each line that left the top of the normal screen, where the read
+    /// that moved it starts. Oldest first, at most one screen of them.
+    scrolled_at: VecDeque<u64>,
     /// Tracks whether the absorbed stream is at a sequence boundary.
     stream_boundary: SequenceBoundary,
     /// DEC private mode 2004 — bracketed paste. Tracked here because it is the
@@ -298,6 +305,8 @@ impl Grid {
                 rows,
             }],
             stream_end: 0,
+            read_end: 0,
+            scrolled_at: VecDeque::new(),
             stream_boundary: SequenceBoundary::default(),
             bracketed_paste: false,
             dirty: false,
@@ -629,6 +638,7 @@ impl Grid {
                 saved: n.saved,
                 region: (n.scroll_top, n.scroll_bottom),
             }),
+            scrolled_at: self.scrolled_at.iter().copied().collect(),
         }
     }
 
@@ -642,6 +652,7 @@ impl Grid {
         if let Some(boundary) = self.stream_boundary.scan(data) {
             self.set_stream_end(start + boundary as u64);
         }
+        self.read_end = self.read_end.max(start + data.len() as u64);
     }
 
     /// Advance the stream end to `end` (exclusive). Monotonic: an older offset
@@ -777,6 +788,13 @@ impl Grid {
         let n = (n as usize).min(region_rows);
         let cols = self.cols as usize;
         let blank = self.blank();
+        if top == 0 && self.normal.is_none() {
+            self.scrolled_at
+                .extend(std::iter::repeat_n(self.read_end, n));
+            let most = self.rows as usize;
+            let over = self.scrolled_at.len().saturating_sub(most);
+            self.scrolled_at.drain(..over);
+        }
         for r in top..=bottom {
             let src = r + n;
             if src <= bottom {
@@ -1195,6 +1213,10 @@ pub struct PaneSnapshot {
     /// The normal screen, while the alternate one is shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normal: Option<NormalScreen>,
+    /// For the last lines that left the top of the normal screen, at most one
+    /// screen of them, where in the output that happened. A pane that lacks
+    /// output learns from it how far its screen has moved on.
+    pub scrolled_at: Vec<u64>,
 }
 
 /// The screen a full-screen program gives back when it ends.
@@ -2725,6 +2747,34 @@ mod tests {
             grid.feed(&mut parser, two);
             assert_eq!(grid.row_text(0), text, "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn tells_where_lines_left_the_normal_screen() {
+        let mut grid = Grid::new(10, 3);
+        let mut parser = vte::Parser::new();
+        let mut end = 0;
+        let mut read = |grid: &mut Grid, bytes: &[u8]| {
+            grid.feed(&mut parser, bytes);
+            grid.absorb_stream(end, bytes);
+            end += bytes.len() as u64;
+            serde_json::to_value(grid.pane_snapshot()).unwrap()["scrolled_at"].clone()
+        };
+        assert_eq!(read(&mut grid, b"a\r\nb\r\nc"), serde_json::json!([]));
+        // This read starts at 7, and ends within a sequence.
+        assert_eq!(read(&mut grid, b"\r\nd\x1b["), serde_json::json!([7]));
+        assert_eq!(
+            read(&mut grid, b"m\r\ne\r\nf"),
+            serde_json::json!([7, 12, 12])
+        );
+        // Neither lines of a full screen, nor those below a fixed head.
+        read(&mut grid, b"\x1b[?1049h\n\n\n\n\x1b[?1049l");
+        let at = read(&mut grid, b"\x1b[2;3r\x1b[3H\n\n");
+        assert_eq!(at, serde_json::json!([7, 12, 12]));
+        // Above a fixed foot they do, and the oldest places go.
+        let start = grid.read_end;
+        let at = read(&mut grid, b"\x1b[1;2r\x1b[2H\n\n");
+        assert_eq!(at, serde_json::json!([12, start, start]));
     }
 
     #[test]
