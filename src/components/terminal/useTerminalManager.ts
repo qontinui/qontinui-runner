@@ -40,6 +40,7 @@ import {
   type CloseRoute,
   type PendingCloseState,
 } from "./pendingCloseReducer";
+import type { UnresumedProfileSession } from "./zoneProfileStorage";
 import { useShowToast } from "@/contexts/ToastContext";
 
 const logger = createLogger("TerminalManager");
@@ -235,6 +236,7 @@ function carryOverTab(next: TerminalTab, was: TerminalTab | undefined): Terminal
       claudeRecordConfigDir: was.claudeRecordConfigDir,
       resumeFailed: was.resumeFailed,
       restoreTerminalOnly: was.restoreTerminalOnly,
+      unresumedProfileSession: was.unresumedProfileSession,
     }),
   };
 }
@@ -315,6 +317,13 @@ export interface TerminalTab {
    * Cleared once the user dismisses the note or the tab is otherwise used.
    */
   restoreTerminalOnly?: boolean;
+  /**
+   * The session a loaded zone profile puts in this tab's zone when its CLI
+   * cannot bring the conversation back, so nothing was resumed. Read only by
+   * `captureZoneSessions`, so that saving the profile again keeps it. It is not
+   * this tab's session: `claudeSessionId` stays empty.
+   */
+  unresumedProfileSession?: UnresumedProfileSession;
   /**
    * True when the runner's focus coalescer suppressed this tab
    * (`terminal-created` `surface: false`): one of a burst of unattended spawns.
@@ -2274,6 +2283,7 @@ export function useTerminalManager(
           | "isReconnecting"
           | "resumeFailed"
           | "restoreTerminalOnly"
+          | "unresumedProfileSession"
           | "activityTitle"
         >
       >,

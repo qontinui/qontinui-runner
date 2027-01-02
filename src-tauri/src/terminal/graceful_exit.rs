@@ -5467,9 +5467,10 @@ mod tests {
     }
 
     /// No image-only subtree liveness read may come back: outside the two
-    /// modules that own the image witness, `is_countable_claude` is called
-    /// only by the allowlisted whole-table readers below, and the three
-    /// deleted image-only subtree reads are defined nowhere.
+    /// modules that own the image witness, `is_countable_claude` and
+    /// `is_countable_ai_cli` are called only by the allowlisted whole-table
+    /// readers below, and the three deleted image-only subtree reads are
+    /// defined nowhere.
     #[test]
     fn no_image_only_subtree_liveness_read_outside_the_look() {
         // path → why it may call the image check directly.
@@ -5527,10 +5528,12 @@ mod tests {
                         offenders.push(format!("{rel}: defines {deleted}"));
                     }
                 }
-                if src.contains("is_countable_claude(")
-                    && !ALLOWED.iter().any(|(allowed, _)| *allowed == rel)
-                {
-                    offenders.push(format!("{rel}: calls is_countable_claude"));
+                for image_check in ["is_countable_claude(", "is_countable_ai_cli("] {
+                    if src.contains(image_check)
+                        && !ALLOWED.iter().any(|(allowed, _)| *allowed == rel)
+                    {
+                        offenders.push(format!("{rel}: calls {image_check}"));
+                    }
                 }
             }
         }

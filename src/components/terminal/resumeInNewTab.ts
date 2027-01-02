@@ -53,6 +53,7 @@ import type { SpawnSource } from "./spawnSource";
 import { buildResumeCmd, decideColdResume, runVerifiedResume } from "./useTerminalInitialization";
 import type { PastSession } from "./usePastSessions";
 import type { TerminalRefsMap } from "./writeWhenReady";
+import type { UnresumedProfileSession } from "./zoneProfileStorage";
 
 /** What to resume. */
 export interface ResumeTarget {
@@ -155,6 +156,7 @@ export interface ResumeInNewTabDeps {
       isReconnecting?: boolean;
       resumeFailed?: boolean;
       restoreTerminalOnly?: boolean;
+      unresumedProfileSession?: UnresumedProfileSession;
     }>,
   ) => void;
   terminalRefs: TerminalRefsMap;
@@ -595,7 +597,16 @@ export async function resumeProfileSession(
     cliProfilesLoaded() &&
     providerDescriptorFor(provider)?.restoreTier() !== "full"
   ) {
-    deps.updateTab(tabId, { restoreTerminalOnly: true });
+    // The tab stays a shell: the session may be running in another one, and its
+    // record must not move here. Only the next save of the profile reads this.
+    deps.updateTab(tabId, {
+      restoreTerminalOnly: true,
+      unresumedProfileSession: {
+        claudeSessionId,
+        claudeConfigDir: dirs === null ? args.configDir : dirs.typedDir,
+        provider,
+      },
+    });
     return { kind: "failed", failure: "terminal-only", tabId };
   }
   if (dirs === null) {

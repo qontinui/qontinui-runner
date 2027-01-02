@@ -4022,10 +4022,10 @@ pub(crate) fn create_terminal_session_backend(
         extra_env,
         resource_override,
         // Every backend spawn pins the account it resolved (`capture_hint.config_dir`,
-        // the same field that became the `CLAUDE_CONFIG_DIR` pair above; `None`
-        // is the ambient default, gated as such), and execs an interactive
-        // `claude` — so trust is DERIVED for that account, never minted for every
-        // account on the box.
+        // the same field that became the launched CLI's own account variable
+        // above; `None` is the ambient default, gated as such), and execs an
+        // interactive agent — so trust is DERIVED for that account, never minted
+        // for every account on the box.
         crate::terminal::TrustArm::Pinned(capture_hint.as_ref().and_then(|h| h.config_dir.clone())),
         // A gate continuation is coord-spawned: no picker chose a tenant.
         None,

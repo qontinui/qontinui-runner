@@ -32,8 +32,13 @@ export interface ZoneSessionInfo {
   provider?: string;
 }
 
+/** A profile's session that loading the profile could not resume. */
+export type UnresumedProfileSession = Omit<ZoneSessionInfo, "zoneIndex">;
+
 /**
- * The sessions a profile saves: one per zone whose tab carries a session id. A
+ * The sessions a profile saves: one per zone whose tab carries a session id, or
+ * stands in for one the profile could not resume
+ * (`TerminalTab.unresumedProfileSession`), unless another tab has that one. A
  * tab nothing named a provider for is saved as `unknown` rather than without
  * one, so with no record of it either it stays unknown, rather than being taken
  * for a session saved before the field existed. Pure.
@@ -42,14 +47,21 @@ export function captureZoneSessions(
   assignments: Readonly<Record<number, string>>,
   tabs: readonly Pick<
     TerminalTab,
-    "id" | "claudeSessionId" | "claudeConfigDir" | "sessionProvider"
+    "id" | "claudeSessionId" | "claudeConfigDir" | "sessionProvider" | "unresumedProfileSession"
   >[],
 ): ZoneSessionInfo[] {
   const tabsById = new Map(tabs.map((t) => [t.id, t]));
+  const held = new Set(tabs.map((t) => t.claudeSessionId));
   const sessions: ZoneSessionInfo[] = [];
   for (const [zoneIndex, tabId] of Object.entries(assignments)) {
     const tab = tabsById.get(tabId);
-    if (!tab?.claudeSessionId) continue;
+    if (!tab?.claudeSessionId) {
+      const unresumed = tab?.unresumedProfileSession;
+      if (unresumed && !held.has(unresumed.claudeSessionId)) {
+        sessions.push({ zoneIndex: Number(zoneIndex), ...unresumed });
+      }
+      continue;
+    }
     sessions.push({
       zoneIndex: Number(zoneIndex),
       claudeSessionId: tab.claudeSessionId,

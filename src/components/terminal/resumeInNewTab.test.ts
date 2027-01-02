@@ -490,7 +490,12 @@ describe("the default account's explicit path stays out of tabs and profiles", (
   it("a zone-profile session of a terminal-only or unprofiled provider is not typed", async () => {
     setCliProfiles(servedProfiles as unknown as ServedCliProfile[]);
     try {
-      for (const provider of ["codex", "no-such-cli"]) {
+      const unsafe = "/home/u/$(x)";
+      for (const [provider, configDir] of [
+        ["codex", "/home/u/.codex-work"],
+        ["codex", unsafe],
+        ["no-such-cli", undefined],
+      ] as const) {
         const updateTab = vi.fn();
         const verify = vi.fn(async () => "verified" as const);
         const invokeFn = vi.fn(async () => ({}));
@@ -508,7 +513,7 @@ describe("the default account's explicit path stays out of tabs and profiles", (
             {
               tabId: "tab-9",
               claudeSessionId: "abc-123",
-              configDir: undefined,
+              configDir,
               provider,
               savedProvider: provider,
               recordOpen,
@@ -517,7 +522,13 @@ describe("the default account's explicit path stays out of tabs and profiles", (
         ).resolves.toEqual({ kind: "failed", failure: "terminal-only", tabId: "tab-9" });
         expect(verify).not.toHaveBeenCalled();
         expect(invokeFn).not.toHaveBeenCalled();
-        expect(updateTab.mock.calls).toEqual([["tab-9", { restoreTerminalOnly: true }]]);
+        // The tab claims no session, and saving the profile again keeps this one.
+        expect(updateTab).toHaveBeenCalledTimes(1);
+        const stamped = updateTab.mock.calls[0]?.[1];
+        expect(Object.keys(stamped)).toEqual(["restoreTerminalOnly", "unresumedProfileSession"]);
+        expect(captureZoneSessions({ 3: "tab-9" }, [{ id: "tab-9", ...stamped }])).toEqual([
+          { zoneIndex: 3, claudeSessionId: "abc-123", claudeConfigDir: configDir, provider },
+        ]);
       }
     } finally {
       resetCliProfiles();
@@ -805,7 +816,17 @@ describe("a zone session saved without a provider", () => {
     const { attempts, updateTab, verify } = await restore([{ claudeSessionId: "sid" }]);
     expect(verify).not.toHaveBeenCalled();
     expect(attempts).toEqual([{ kind: "failed", failure: "terminal-only", tabId: "tab-9" }]);
-    expect(updateTab.mock.calls).toEqual([["tab-9", { restoreTerminalOnly: true }]]);
+    expect(updateTab).toHaveBeenCalledTimes(1);
+    expect(updateTab).toHaveBeenCalledWith(
+      "tab-9",
+      expect.objectContaining({
+        restoreTerminalOnly: true,
+        unresumedProfileSession: expect.objectContaining({
+          claudeSessionId: "sid",
+          provider: "codex",
+        }),
+      }),
+    );
   });
 
   it("resumes as the legacy provider when the runner has no record of it", async () => {

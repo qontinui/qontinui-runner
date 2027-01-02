@@ -2042,9 +2042,10 @@ pub struct SessionBoundPayload {
     pub terminal_id: String,
     pub session_id: String,
     /// The CLI profile id on the session's lifecycle record, which the tab
-    /// carries as its `sessionProvider`. Always read back from what was
-    /// recorded, never named by an emitter: the tab's provider decides which
-    /// CLI's resume line it is later offered.
+    /// carries as its `sessionProvider`. Read back from what was recorded, or,
+    /// for a CLI that names its session itself, the adapter's provider the
+    /// capture recorded it under. An emitter never picks one of its own: the
+    /// tab's provider decides which CLI's resume line it is later offered.
     pub provider: String,
     /// Empty string when the bind didn't resolve a config dir (rung-2 cmdline
     /// bind whose transcript hasn't appeared yet, or a migrated session whose
