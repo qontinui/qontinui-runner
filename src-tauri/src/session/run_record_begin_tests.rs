@@ -88,6 +88,10 @@ impl Registry {
         events(&self.outbox)
     }
 
+    fn assert_open(&self, id: &str) {
+        assert_eq!(self.store.get(id).unwrap().state, "open", "{id}");
+    }
+
     fn row(&self) -> TerminalSessionRecord {
         self.store.get(SID).unwrap()
     }
@@ -308,19 +312,25 @@ fn a_resumed_run_without_launch_facts_names_no_origin() {
     assert!(r.facts_of_run_2().get("spawn_origin").is_none());
 }
 
-/// Two rows on `term-9` with facts of their own, opened in either order.
+/// Two open rows on `term-9` with facts of their own, opened in either order.
+/// Only the first is confirmed: a confirmed second one would retire it.
 fn two_rows(n: u128, first: SpawnOrigin, second: SpawnOrigin, swap: bool) -> Registry {
     let mut rows = [(n * 2, first), (n * 2 + 1, second)];
     if swap {
         rows.swap(0, 1);
     }
     let r = registry(&[]);
-    for (id, origin) in rows {
-        // Confirmed, so the second does not close the first as a phantom.
+    for (i, (id, origin)) in rows.into_iter().enumerate() {
         let mut row = rec(&Uuid::from_u128(id + 100).to_string());
         row.terminal_id = "term-9".to_string();
         row.spawn = Some(facts(origin));
+        if i == 1 {
+            row.confirmed_at = None;
+        }
         r.store.record_open(row);
+    }
+    for (id, _) in rows {
+        r.assert_open(&Uuid::from_u128(id + 100).to_string());
     }
     r
 }
@@ -352,10 +362,11 @@ fn the_panes_own_row_speaks_before_one_that_moved_there() {
         r.store.record_open(moved.clone());
         moved.terminal_id = "term-9".to_string();
         r.store.record_open(moved);
-        let mut own = rec(PIN);
-        own.terminal_id = "term-9".to_string();
+        // Unconfirmed, so that it does not retire the guest.
+        let mut own = unproven(PIN, "term-9");
         own.spawn = Some(facts(SpawnOrigin::Steward));
         r.store.record_open(own);
+        r.assert_open(&guest);
 
         r.store.record_open(unproven(SID, "term-9"));
         assert_eq!(
@@ -369,14 +380,15 @@ fn the_panes_own_row_speaks_before_one_that_moved_there() {
 /// The stamp is about the newest launch on the pane.
 #[test]
 fn the_most_recently_opened_row_takes_the_stamp() {
-    for n in 0..16 {
-        let older = Uuid::from_u128(n + 100).to_string();
+    // Ids on both sides of SID's: the time decides, the id only breaks a tie.
+    for n in (100..108).chain(u128::MAX - 8..u128::MAX) {
+        let older = Uuid::from_u128(n).to_string();
         let r = registry(&[]);
-        let mut row = rec(&older);
-        r.store.record_open(row.clone());
+        r.store.record_open(rec(&older));
         std::thread::sleep(std::time::Duration::from_millis(2));
-        row.claude_session_id = SID.to_string();
-        r.store.record_open(row);
+        // Unconfirmed, so that it does not retire the older one.
+        r.store.record_open(unproven(SID, "term-1"));
+        r.assert_open(&older);
         assert!(r
             .store
             .record_spawn_facts("term-1", facts(SpawnOrigin::Steward), 0));
@@ -418,7 +430,13 @@ fn every_headless_row_names_its_coord_session() {
         AgenticRunLedger::open(Some(ledger), Arc::new(RunSeqCounter::in_memory())),
     );
     next.end_previous_process_agentic_runs();
-    assert_eq!(events(&outbox).last().unwrap(), &("end".to_string(), 2));
+    // `next` has a machine id of its own, so its row has no order among the rest.
+    let mut rows = events(&outbox);
+    rows.sort();
+    assert_eq!(
+        rows,
+        run(&[("end", 1), ("end", 2), ("start", 1), ("start", 2)])
+    );
 
     for row in bodies(&outbox) {
         assert_eq!(row["facts"]["coord_session_id"], coord.to_string(), "{row}");
