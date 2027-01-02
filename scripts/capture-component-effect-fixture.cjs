@@ -297,7 +297,7 @@ function readFixtureRegistration({ componentId: FIXTURE_COMPONENT_ID, file: SOUR
 // --- 3. Load the REAL serializeComponent from utils.ts ----------------------
 
 /**
- * `utils.ts` imports two runtime modules that `serializeComponent` never
+ * `utils.ts` imports runtime modules that `serializeComponent` never
  * touches. Stubbing them keeps the capture free of a DOM/Tauri environment
  * while leaving the function under test untouched. An unexpected import throws
  * rather than resolving to an empty object — a new runtime dependency in this
@@ -307,6 +307,7 @@ const MODULE_STUBS = {
   "@/lib/runner-api": { getApiPort: () => 0 },
   "@qontinui/ui-bridge": { serializeRegisteredElement: () => ({}) },
   "./types": {},
+  "./windowClock": { askWindow: async () => {}, readWindowClock: () => ({}) },
 };
 
 function loadSerializeComponent() {
