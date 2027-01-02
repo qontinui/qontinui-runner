@@ -35,3 +35,5 @@
 2027-01-02T12:20:43Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:23:21Z	drop	1	2027-01-01-builder-defects-found-while-fixing-the-audit-batch						gate=6342849a-b33f-4ceb-bd71-30b48663dbea
 2027-01-02T12:23:21Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T13:16:43Z	drop	1	2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute						gate=2b1bba2b-bddf-4c43-8788-5d6799283fc1
+2027-01-02T13:16:43Z	guard	1						needs_the_lane.sh_of_origin/main	
