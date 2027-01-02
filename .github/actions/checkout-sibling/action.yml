@@ -964,6 +964,7 @@ runs:
     - id: materialise
       shell: bash
       env:
+        GH_TOKEN: ${{ github.token }}
         SIBLING_REPO: ${{ inputs.repo }}
         TARGET_PATH: ${{ inputs.path }}
         REF: ${{ steps.resolve.outputs.ref }}
@@ -1012,7 +1013,35 @@ runs:
         git -C "${dest}" remote add origin "https://github.com/${SIBLING_REPO}.git"
         # Refname/SHA via env and "$target", never spliced — same injection
         # discipline the resolve step keeps (property 1).
-        git -C "${dest}" fetch --depth 1 --no-tags origin "${target}"
+        #
+        # AUTHENTICATED, AND TRIED THREE TIMES. GitHub answers anonymous git from
+        # a busy runner address with a 401, which git reports as "could not read
+        # Username for 'https://github.com'". One anonymous attempt therefore
+        # reds a job before it compiles anything (runner run 53198072220
+        # attempt 1, 2027-01-01). The credential reaches git through its
+        # environment only: never on argv, and never in the sibling's
+        # .git/config, which outlives the job on a self-hosted runner.
+        fetch_sibling() (
+          if [ -n "${GH_TOKEN:-}" ]; then
+            basic="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
+            echo "::add-mask::${basic}"
+            i="${GIT_CONFIG_COUNT:-0}"
+            export "GIT_CONFIG_KEY_${i}=http.https://github.com/.extraheader"
+            export "GIT_CONFIG_VALUE_${i}=AUTHORIZATION: basic ${basic}"
+            export GIT_CONFIG_COUNT="$((i + 1))"
+          fi
+          GIT_TERMINAL_PROMPT=0 git -C "${dest}" fetch --depth 1 --no-tags origin "${target}"
+        )
+        attempt=1
+        until fetch_sibling; do
+          if [ "${attempt}" -ge 3 ]; then
+            echo "::error::Could not fetch ${SIBLING_REPO} @ ${target} in ${attempt} attempts."
+            exit 1
+          fi
+          echo "::warning::Fetch of ${SIBLING_REPO} failed (attempt ${attempt} of 3); retrying."
+          sleep "$((attempt * 10))"
+          attempt="$((attempt + 1))"
+        done
         git -C "${dest}" checkout -q FETCH_HEAD
 
         got="$(git -C "${dest}" rev-parse HEAD)"

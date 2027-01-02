@@ -562,6 +562,7 @@ observes = [
 name = "checkout-sibling-tests"
 observes = [
   "scripts/tests/test_checkout_sibling_resolve.sh",
+  "scripts/tests/test_checkout_sibling_materialise.sh",
   ".github/workflows/checkout-sibling-tests.yml",
 ]
 
