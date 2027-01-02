@@ -457,7 +457,7 @@ export function RouteAwareness({ children }: { children: React.ReactNode }) {
       // matched: true is safe ONLY because \`unmatched\` overrides it on a 404.
       pattern: routePatternFromParams(pathname, params, { matched: true }),
       patternSource: 'router',
-      queryParams: Object.fromEntries(searchParams),
+      queryParams: Object.fromEntries(searchParams ?? []),
     },
     { unmatched },
   );
@@ -565,6 +565,7 @@ const pathname = usePathname();
 
 // Map routes to semantic names
 const pageInfo = useMemo(() => {
+  if (!pathname) return { name: 'Unknown', section: 'unknown' };
   if (pathname === '/') return { name: 'Home', section: 'main' };
   if (pathname.startsWith('/dashboard')) return { name: 'Dashboard', section: 'dashboard' };
   // ... more routes
@@ -576,7 +577,7 @@ usePageContext(pageInfo);
 \`\`\`
 
 \`usePathname()\` works under both routers, but under \`pages/\` it is \`null\` until
-the path of a dynamic page is known: return the \`'Unknown'\` entry for \`null\`.
+the path of a dynamic page is known. Keep the \`null\` check.
 
 **Important:** The UIBridgeHooks component must be a \`'use client'\` component placed inside the UIBridgeProvider, in the root layout (App Router) or in \`pages/_app.tsx\` (Pages Router). It renders \`null\`, so it cannot provide the not-found signal: it must never call \`useRouteAwareness\`.
 `.trim();

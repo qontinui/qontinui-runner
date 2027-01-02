@@ -968,6 +968,17 @@ function fencesFor(prompt: string, file: string): string[] {
  * app uses, so the prompt must carry both recipes and the rule for choosing.
  */
 describe("buildHookGenPrompt — Next.js teaches both routers", () => {
+  // With both app/ and pages/, Next types these hooks as nullable, and under
+  // pages/ they are null at runtime until the router is ready.
+  it("handles a null pathname and null search params", () => {
+    const prompt = buildHookGenPrompt({ framework: "next_js", project_path: "/x" }, ALL_CATEGORIES);
+    expect(prompt).toContain("Object.fromEntries(searchParams ?? [])");
+    expect(prompt).not.toContain("Object.fromEntries(searchParams)");
+    const guard = prompt.indexOf("if (!pathname) return { name: 'Unknown'");
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(prompt.indexOf("pathname.startsWith("));
+  });
+
   const prompt = buildHookGenPrompt({ framework: "next_js", project_path: "/x" }, [
     "route-awareness",
   ]);
