@@ -773,15 +773,10 @@ fn announce_api_ready(app_state: &AppState, emitter: &tauri::AppHandle, port: u1
         info!("Emitted api-ready event (port {})", port);
     }
 
-    // Update window title if using non-default port or instance name
-    let default_port = crate::mcp::types::MCP_API_PORT;
-    let instance_name = crate::instance::instance_name();
-    let needs_title_update = port != default_port || instance_name.is_some();
-    if needs_title_update {
-        let title = match instance_name {
-            Some(name) => format!("Qontinui Runner — {} [:{}]", name, port),
-            None => format!("Qontinui Runner [:{}]", port),
-        };
+    // The first window was built before the port was known. A rebuilt one gets
+    // the same title from `build_main_window`.
+    let title = crate::webview_recovery::main_window_title(Some(port));
+    if title != crate::webview_recovery::PLAIN_WINDOW_TITLE {
         if let Some(window) =
             emitter.get_webview_window(qontinui_runner_lib::get_main_window_label())
         {

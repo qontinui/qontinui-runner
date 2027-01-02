@@ -292,6 +292,28 @@ pub struct MainWindowSpec {
 /// [`build_main_window`]; read by the recreate rung.
 static MAIN_WINDOW_SPEC: OnceLock<MainWindowSpec> = OnceLock::new();
 
+/// The main window's title while nothing tells this runner from the main one.
+pub(crate) const PLAIN_WINDOW_TITLE: &str = "Qontinui Runner";
+
+/// The main window's title, for the port the API listens on (`None` before it
+/// does). The API sets it on the first window once the port is known;
+/// [`build_main_window`] gives it to every window built after that.
+pub(crate) fn main_window_title(api_port: Option<u16>) -> String {
+    title_for(crate::instance::instance_name().as_deref(), api_port)
+}
+
+/// A named runner shows its name and port, an unnamed one only a port that is
+/// not the default.
+fn title_for(instance_name: Option<&str>, api_port: Option<u16>) -> String {
+    match (instance_name, api_port) {
+        (Some(name), Some(port)) => format!("{PLAIN_WINDOW_TITLE} — {name} [:{port}]"),
+        (None, Some(port)) if port != crate::mcp::types::MCP_API_PORT => {
+            format!("{PLAIN_WINDOW_TITLE} [:{port}]")
+        }
+        _ => PLAIN_WINDOW_TITLE.to_string(),
+    }
+}
+
 /// Build the runner's main window.
 ///
 /// **This is the single construction site for the main window.** `main.rs`
@@ -347,7 +369,7 @@ pub fn build_main_window(
     let url = tauri::WebviewUrl::App("index.html".into());
 
     let mut builder = tauri::WebviewWindowBuilder::new(app, label, url)
-        .title("Qontinui Runner")
+        .title(main_window_title(crate::mcp::types::recorded_bound_port()))
         .inner_size(spec.initial_size.0, spec.initial_size.1)
         .min_inner_size(1200.0, 700.0)
         .fullscreen(false)
@@ -4793,6 +4815,54 @@ mod tests {
             calls_inside_and_outside(&body, "run_detached", "run_ui_recovery"),
             (1, 0),
             "trigger_ui_recovery must run its body inside run_detached"
+        );
+    }
+
+    #[test]
+    fn the_title_names_a_runner_that_is_not_the_main_one() {
+        let default = crate::mcp::types::MCP_API_PORT;
+        for (name, port, title) in [
+            (Some("test"), Some(9877), "Qontinui Runner — test [:9877]"),
+            (
+                Some("test"),
+                Some(default),
+                "Qontinui Runner — test [:9876]",
+            ),
+            (None, Some(9877), "Qontinui Runner [:9877]"),
+            (None, Some(default), "Qontinui Runner"),
+            (Some("test"), None, "Qontinui Runner"),
+            (None, None, "Qontinui Runner"),
+        ] {
+            assert_eq!(title_for(name, port), title, "{name:?} {port:?}");
+        }
+    }
+
+    /// The API titles the window once, when it is ready. A window rebuilt later
+    /// has to get the same title from its builder. An `AppHandle` cannot be
+    /// built here, so this pins the source.
+    #[test]
+    fn a_rebuilt_window_gets_the_title_the_api_gave_the_first_one() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = |source: &str, name: &str| {
+            fn_body(source, name).unwrap_or_else(|| panic!("fn {name} is gone"))
+        };
+
+        assert!(body(SOURCE, "recreate_main_window").contains("build_main_window("));
+        let build = body(SOURCE, "build_main_window");
+        assert_eq!(build.matches(".title(").count(), 1);
+        assert!(
+            build.contains(".title(main_window_title(crate::mcp::types::recorded_bound_port()))"),
+            "build_main_window must title the window for the bound port"
+        );
+
+        let serve = include_str!("mcp_api/serve.rs");
+        assert!(
+            body(serve, "announce_api_ready").contains("main_window_title(Some(port))"),
+            "the API must title the first window with the same function"
+        );
+        assert!(
+            body(serve, "record_api_listener").contains("set_bound_port(bound_port)"),
+            "without the recorded port a rebuilt window has the plain title"
         );
     }
 
